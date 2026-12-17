@@ -24,3 +24,5 @@ jobs:
       - name: Run Rust compiler tests (pact-rs)
         working-directory: pact-rs
         run: cargo test
+      - name: Run autonomous quality & security gate
+        run: python scripts/pact_gate.py
