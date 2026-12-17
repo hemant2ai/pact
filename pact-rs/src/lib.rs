@@ -792,6 +792,79 @@ fn collect_expr_calls<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a [Expr], us
     }
 }
 
+fn static_tool_cost(target: &str) -> f64 {
+    if target.starts_with("fs.") {
+        0.01
+    } else if target.starts_with("db.") {
+        0.02
+    } else if target.starts_with("model.") {
+        0.03
+    } else if target.starts_with("net.") {
+        0.05
+    } else if target.starts_with("pay.") || target.starts_with("shell.") {
+        0.10
+    } else {
+        0.01
+    }
+}
+
+fn static_block_cost(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visiting: &HashSet<String>) -> f64 {
+    let mut total = 0.0_f64;
+    for stmt in stmts {
+        match stmt {
+            Stmt::If { then_body, else_body, .. } => {
+                total += static_block_cost(then_body, by_name, visiting)
+                    .max(static_block_cost(else_body, by_name, visiting));
+            }
+            Stmt::Repeat { count, body } => {
+                total += (*count as f64) * static_block_cost(body, by_name, visiting);
+            }
+            Stmt::Spawn { agent, args, .. } => {
+                for a in args {
+                    let mut calls = Vec::new();
+                    collect_expr_calls(a, &mut calls);
+                    for (t, _, _) in calls {
+                        if is_side_effect(t) {
+                            total += static_tool_cost(t);
+                        }
+                    }
+                }
+                if !visiting.contains(agent) {
+                    if let Some(child) = by_name.get(agent) {
+                        if let Some(cfn) = child.functions.iter().find(|f| f.name == "process") {
+                            let mut next = visiting.clone();
+                            next.insert(agent.clone());
+                            total += static_block_cost(&cfn.body, by_name, &next);
+                        }
+                    }
+                }
+            }
+            Stmt::Let { expr, .. } | Stmt::Return { expr, .. } | Stmt::ExprStmt { expr } => {
+                let mut calls = Vec::new();
+                collect_expr_calls(expr, &mut calls);
+                for (t, _, _) in calls {
+                    if is_side_effect(t) {
+                        total += static_tool_cost(t);
+                    }
+                }
+            }
+            Stmt::Emit { args } => {
+                for a in args {
+                    let mut calls = Vec::new();
+                    collect_expr_calls(a, &mut calls);
+                    for (t, _, _) in calls {
+                        if is_side_effect(t) {
+                            total += static_tool_cost(t);
+                        }
+                    }
+                }
+            }
+            Stmt::RequireHuman { .. } => {}
+        }
+    }
+    (total * 1_000_000.0).round() / 1_000_000.0
+}
+
 fn static_block_calls(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visiting: &HashSet<String>) -> (usize, bool) {
     let mut total = 0usize;
     for stmt in stmts {
@@ -1155,6 +1228,18 @@ pub fn verify_agents(agents: &[AgentDecl]) -> Vec<Diagnostic> {
                         diags.push(Diagnostic {
                             code: "E004",
                             message: format!("Static call count ({}) exceeds budget calls <= {}", calls, max_c),
+                            line: f.line,
+                        });
+                    }
+                }
+                if let Some(max_usd) = b.max_cost_usd {
+                    let mut vis = HashSet::new();
+                    vis.insert(ag.name.clone());
+                    let est = static_block_cost(&f.body, &by_name, &vis);
+                    if est > max_usd {
+                        diags.push(Diagnostic {
+                            code: "E004",
+                            message: format!("Static estimated cost (${:.2}) exceeds budget cost_usd <= {}", est, max_usd),
                             line: f.line,
                         });
                     }

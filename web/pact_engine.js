@@ -502,6 +502,43 @@ function exprIsTainted(expr, taintedVars) {
   return false;
 }
 
+function staticBlockCost(stmts, byName, visiting) {
+  let total = 0;
+  for (const stmt of stmts) {
+    if (stmt.kind === "if") {
+      total += Math.max(
+        staticBlockCost(stmt.data.then, byName, visiting),
+        staticBlockCost(stmt.data.else, byName, visiting)
+      );
+      continue;
+    }
+    if (stmt.kind === "repeat") {
+      total += Number(stmt.data.count) * staticBlockCost(stmt.data.body, byName, visiting);
+      continue;
+    }
+    for (const [target] of stmtCalls(stmt)) {
+      if (SIDE_EFFECT_PREFIXES.some((p) => target.startsWith(p))) {
+        total = Number((total + toolCost(target)).toFixed(6));
+      }
+    }
+    if (stmt.kind === "spawn") {
+      const childName = stmt.data.agent;
+      if (!visiting.has(childName)) {
+        const child = byName.get(childName);
+        if (child) {
+          const childFn = child.functions.find((f) => f.name === "process");
+          if (childFn) {
+            const nextVisit = new Set(visiting);
+            nextVisit.add(childName);
+            total = Number((total + staticBlockCost(childFn.body, byName, nextVisit)).toFixed(6));
+          }
+        }
+      }
+    }
+  }
+  return total;
+}
+
 function staticBlockCalls(stmts, byName, visiting) {
   let total = 0;
   for (const stmt of stmts) {
@@ -798,6 +835,16 @@ export function verifyAgents(agents) {
           message: `Static call count (${callCount}) in '${ag.name}.${fn.name}' exceeds budget calls <= ${ag.budget.max_calls}.`,
           line: fn.line,
         });
+      }
+      if (ag.budget && ag.budget.max_cost_usd !== null) {
+        const estCost = staticBlockCost(fn.body, byName, new Set([ag.name]));
+        if (estCost > ag.budget.max_cost_usd) {
+          diags.push({
+            code: "E004",
+            message: `Static estimated cost ($${estCost.toFixed(2)}) in '${ag.name}.${fn.name}' exceeds budget cost_usd <= ${ag.budget.max_cost_usd}.`,
+            line: fn.line,
+          });
+        }
       }
     }
   }

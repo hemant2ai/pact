@@ -123,5 +123,10 @@
     "name": "model_reason_taint_blocked",
     "source": "agent ModelTaint {\n  cap model.reason(\"prompt\")\n  cap shell.exec(\"git\")\n  budget calls <= 2\n  fn process(q: Json) -> Result {\n    let cmd = model.reason(\"prompt\", q)\n    return shell.exec(\"git\", cmd)\n  }\n}",
     "expect_diag_codes": ["E005"]
+  },
+  {
+    "name": "static_cost_usd_overflow",
+    "source": "agent CostOverflow {\n  cap pay.transfer(\"vendor-allowlist\")\n  budget calls <= 5, cost_usd <= 0.05\n  fn process(doc: Json) -> Result {\n    return pay.transfer(\"vendor-allowlist\", 100)\n  }\n}",
+    "expect_diag_codes": ["E004"]
   }
 ]

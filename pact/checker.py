@@ -130,6 +130,49 @@ def _static_block_calls(stmts: list[Stmt], by_name: dict[str, AgentDecl], visiti
     return total, False
 
 
+ESTIMATED_TOOL_COST_USD = {
+    "fs.": 0.01,
+    "db.": 0.02,
+    "model.": 0.03,
+    "net.": 0.05,
+    "pay.": 0.10,
+    "shell.": 0.10,
+}
+
+
+def _static_tool_cost(target: str) -> float:
+    for prefix, cost in ESTIMATED_TOOL_COST_USD.items():
+        if target.startswith(prefix):
+            return cost
+    return 0.01
+
+
+def _static_block_cost(stmts: list[Stmt], by_name: dict[str, AgentDecl], visiting: set[str]) -> float:
+    total = 0.0
+    for stmt in stmts:
+        if stmt.kind == "if":
+            total += max(
+                _static_block_cost(stmt.data["then"], by_name, visiting),
+                _static_block_cost(stmt.data["else"], by_name, visiting),
+            )
+            continue
+        if stmt.kind == "repeat":
+            total += int(stmt.data["count"]) * _static_block_cost(stmt.data["body"], by_name, visiting)
+            continue
+        for target, _, _ in _stmt_calls(stmt):
+            if target.startswith(SIDE_EFFECT_PREFIXES):
+                total = round(total + _static_tool_cost(target), 6)
+        if stmt.kind == "spawn":
+            child_name = stmt.data["agent"]
+            if child_name not in visiting:
+                child = by_name.get(child_name)
+                if child:
+                    child_fn = next((f for f in child.functions if f.name == "process"), None)
+                    if child_fn:
+                        total = round(total + _static_block_cost(child_fn.body, by_name, visiting | {child_name}), 6)
+    return total
+
+
 def _static_fn_calls(fn: Any, by_name: dict[str, AgentDecl], visiting: set[str]) -> tuple[int, bool]:
     """Return (worst_case_calls, has_cycle) for a function including spawned child agents."""
     return _static_block_calls(fn.body, by_name, visiting)
@@ -432,4 +475,14 @@ def verify_agents(agents: list[AgentDecl]) -> list[CheckDiagnostic]:
                         fn.line,
                     )
                 )
+            if ag.budget and ag.budget.max_cost_usd is not None:
+                est_cost = _static_block_cost(fn.body, by_name, {ag.name})
+                if est_cost > ag.budget.max_cost_usd:
+                    diags.append(
+                        CheckDiagnostic(
+                            "E004",
+                            f"Static estimated cost (${est_cost:.2f}) in '{ag.name}.{fn.name}' exceeds budget cost_usd <= {ag.budget.max_cost_usd}.",
+                            fn.line,
+                        )
+                    )
     return diags
