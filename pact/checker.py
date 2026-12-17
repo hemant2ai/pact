@@ -10,8 +10,8 @@ from typing import Any
 
 from pact.parser import AgentDecl, Stmt
 
-SIDE_EFFECT_PREFIXES = ("fs.", "net.", "shell.", "pay.", "db.")
-UNTRUSTED_SOURCES = ("fs.read", "net.get", "net.fetch", "web.fetch", "mail.read")
+SIDE_EFFECT_PREFIXES = ("fs.", "net.", "shell.", "pay.", "db.", "model.")
+UNTRUSTED_SOURCES = ("fs.read", "net.get", "net.fetch", "web.fetch", "mail.read", "model.reason", "model.plan")
 SENSITIVE_SINKS = ("shell.", "pay.", "db.write", "db.delete", "net.post")
 VALIDATOR_CONTRACTS = {"identifier", "int", "amount", "json", "url"}
 SINK_ALLOWED_CONTRACTS: dict[str, set[str]] = {

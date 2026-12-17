@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pact.checker import verify_agents  # noqa: E402
+from pact.ir import emit_ir  # noqa: E402
 from pact.parser import parse  # noqa: E402
 from pact.runtime import PactCompileError, run_source  # noqa: E402
 
@@ -22,6 +23,7 @@ def main() -> None:
 
     p_check = sub.add_parser("check", help="Statically verify capabilities and budgets")
     p_check.add_argument("file", type=Path)
+    p_check.add_argument("--emit-ir", action="store_true", help="Emit typed versioned JSON IR if verification passes")
 
     p_run = sub.add_parser("run", help="Verify and execute a .pact file")
     p_run.add_argument("file", type=Path)
@@ -31,6 +33,7 @@ def main() -> None:
     p_run.add_argument("--approve-id", action="append", default=[], help="Scoped approval_id from AWAITING_HUMAN output")
     p_run.add_argument("--sandbox-root", type=Path, default=None, help="Optional local directory for real fs.read")
     p_run.add_argument("--allow-real-shell", action="store_true", help="Allow declared cap shell.exec binaries via subprocess (shell=False)")
+    p_run.add_argument("--checkpoint", type=Path, default=None, help="Save/resume durable workflow state at require_human gates")
 
     args = parser.parse_args()
     source = args.file.read_text(encoding="utf-8")
@@ -41,7 +44,10 @@ def main() -> None:
             for d in diags:
                 print(f"[{d.code}] line {d.line}: {d.message}", file=sys.stderr)
             sys.exit(1)
-        print("OK: All capabilities, scopes, and budgets verified.")
+        if args.emit_ir:
+            print(json.dumps(emit_ir(source), indent=2))
+        else:
+            print("OK: All capabilities, scopes, and budgets verified.")
     elif args.cmd == "run":
         try:
             res = run_source(
@@ -52,6 +58,7 @@ def main() -> None:
                 approved_ids=args.approve_id,
                 sandbox_root=args.sandbox_root,
                 allow_real_shell=args.allow_real_shell,
+                checkpoint_path=args.checkpoint,
             )
             print(json.dumps(res, indent=2))
         except PactCompileError as exc:

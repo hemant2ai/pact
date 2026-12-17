@@ -6,8 +6,8 @@ const KEYWORDS = new Set([
   "emit", "when", "return", "spawn", "true", "false"
 ]);
 
-const SIDE_EFFECT_PREFIXES = ["fs.", "net.", "shell.", "pay.", "db."];
-const UNTRUSTED_SOURCES = ["fs.read", "net.get", "net.fetch", "web.fetch", "mail.read"];
+const SIDE_EFFECT_PREFIXES = ["fs.", "net.", "shell.", "pay.", "db.", "model."];
+const UNTRUSTED_SOURCES = ["fs.read", "net.get", "net.fetch", "web.fetch", "mail.read", "model.reason", "model.plan"];
 const SENSITIVE_SINKS = ["shell.", "pay.", "db.write", "db.delete", "net.post"];
 export const VALIDATOR_CONTRACTS = new Set(["identifier", "int", "amount", "json", "url"]);
 const SINK_ALLOWED_CONTRACTS = {

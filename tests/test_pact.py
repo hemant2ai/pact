@@ -10,7 +10,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pact.checker import verify_agents  # noqa: E402
+from pact.ir import IR_VERSION, emit_ir  # noqa: E402
 from pact.lexer import LexError  # noqa: E402
+from pact.model_adapter import DeterministicMockModelAdapter  # noqa: E402
 from pact.parser import ParseError, parse  # noqa: E402
 from pact.runtime import PactCompileError, run_source  # noqa: E402
 
@@ -416,6 +418,47 @@ class TestPactLanguage(unittest.TestCase):
         }
         """
         self.assertIn("E003", {d.code for d in verify_agents(parse(bad_file))})
+
+    def test_ir_emitter_model_adapter_and_durable_checkpoint_resume(self) -> None:
+        inv_src = (ROOT / "examples" / "invoice_agent.pact").read_text(encoding="utf-8")
+        ir = emit_ir(inv_src)
+        self.assertEqual(ir["ir_version"], IR_VERSION)
+        self.assertEqual(ir["agents"][0]["name"], "InvoiceHelper")
+        self.assertEqual(ir["agents"][0]["functions"][0]["worst_case_calls"], 2)
+
+        # Model adapter output is tainted until validate()
+        model_src = """
+        agent ModelFlow {
+          cap model.reason("extract_amount")
+          cap pay.transfer("vendor-allowlist")
+          budget calls <= 2, cost_usd <= 0.25
+          fn process(q: Json) -> Result {
+            let raw_amt = model.reason("extract_amount", q)
+            let safe_amt = validate(raw_amt, "amount")
+            return pay.transfer("vendor-allowlist", safe_amt)
+          }
+        }
+        """
+        adapter = DeterministicMockModelAdapter(canned={"extract_amount": "4200"})
+        m_res = run_source(model_src, inputs={"q": "inv"}, model_adapter=adapter)
+        self.assertEqual(m_res["mode"], "model_adapter+simulator")
+        self.assertEqual(m_res["result"], "sim:pay.transfer(vendor-allowlist,4200.0)")
+
+        # Durable checkpoint resume does NOT re-execute fs.read before require_human
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "invoice.ckpt.json"
+            paused = run_source(inv_src, inputs={"doc": {"amount": 7500}}, checkpoint_path=ckpt)
+            self.assertEqual(paused["status"], "AWAITING_HUMAN")
+            self.assertTrue(ckpt.exists())
+            aid = paused["approval_request"]["approval_id"]
+
+            resumed = run_source(inv_src, approved_ids=[aid], checkpoint_path=ckpt)
+            self.assertEqual(resumed["status"], "COMPLETED")
+            self.assertFalse(ckpt.exists())
+            # fs.read ran once before pause + pay.transfer ran once after resume = 2 total calls (not 3!)
+            self.assertEqual(resumed["shared_calls_used"], 2)
+            fs_calls = [t for t in resumed["trace"] if t.get("op") == "call" and t.get("target") == "fs.read"]
+            self.assertEqual(len(fs_calls), 1)
 
 
 if __name__ == "__main__":

@@ -118,5 +118,10 @@
     "name": "malformed_number_literal",
     "source": "agent BadNum {\n  budget calls <= 1\n  fn process(x: Json) -> Int {\n    let v = 1.2.3\n    return 1\n  }\n}",
     "expect_parse_error": true
+  },
+  {
+    "name": "model_reason_taint_blocked",
+    "source": "agent ModelTaint {\n  cap model.reason(\"prompt\")\n  cap shell.exec(\"git\")\n  budget calls <= 2\n  fn process(q: Json) -> Result {\n    let cmd = model.reason(\"prompt\", q)\n    return shell.exec(\"git\", cmd)\n  }\n}",
+    "expect_diag_codes": ["E005"]
   }
 ]

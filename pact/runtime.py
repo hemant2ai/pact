@@ -19,6 +19,7 @@ _IDENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ESTIMATED_TOOL_COST_USD = {
     "fs.": 0.01,
     "db.": 0.02,
+    "model.": 0.03,
     "net.": 0.05,
     "pay.": 0.10,
     "shell.": 0.10,
@@ -84,6 +85,7 @@ def _eval_expr(
     budget_state: dict[str, Any],
     sandbox_root: Path | None,
     allow_real_shell: bool = False,
+    model_adapter: Any = None,
 ) -> Any:
     t = expr["type"]
     if t in ("str", "num", "bool"):
@@ -97,7 +99,7 @@ def _eval_expr(
         return cur
     if t == "call":
         target = expr["target"]
-        args = [_eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell) for a in expr["args"]]
+        args = [_eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter) for a in expr["args"]]
         if target == "validate":
             val = args[0] if args else ""
             contract = str(args[1]) if len(args) > 1 else ""
@@ -157,6 +159,13 @@ def _eval_expr(
             if proc.returncode != 0:
                 raise RuntimeError(f"shell.exec failed ({proc.returncode}): {proc.stderr.strip()}")
             return proc.stdout.strip()
+
+        if target.startswith("model.") and model_adapter is not None:
+            prompt = str(args[0]) if args else ""
+            ctx = args[1] if len(args) > 1 else None
+            out = model_adapter.reason(prompt, ctx)
+            trace.append({"op": "call", "target": target, "args": args, "cost_usd": cost, "mode": "model_adapter"})
+            return out
 
         trace.append({"op": "call", "target": target, "args": args, "cost_usd": cost, "mode": "simulator"})
         return f"sim:{target}({','.join(map(str, args))})"
@@ -255,24 +264,27 @@ def _exec_block(
     budget_state: dict[str, Any],
     sandbox_root: Path | None,
     allow_real_shell: bool,
+    model_adapter: Any = None,
+    start_idx: int = 0,
 ) -> dict[str, Any]:
     return_val: Any = None
-    for idx, stmt in enumerate(stmts):
+    for idx in range(start_idx, len(stmts)):
+        stmt = stmts[idx]
         if stmt.kind == "let":
             env[stmt.data["name"]] = _eval_expr(
-                stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell
+                stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter
             )
         elif stmt.kind == "if":
             branch = stmt.data["then"] if _eval_cond(stmt.data["cond"], env, trace, budget_state, sandbox_root) else stmt.data["else"]
             sub = _exec_block(
-                branch, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
+                branch, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter
             )
             if sub["status"] == "AWAITING_HUMAN" or sub.get("returned"):
                 return sub
         elif stmt.kind == "repeat":
             for _ in range(int(stmt.data["count"])):
                 sub = _exec_block(
-                    stmt.data["body"], ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
+                    stmt.data["body"], ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter
                 )
                 if sub["status"] == "AWAITING_HUMAN" or sub.get("returned"):
                     return sub
@@ -311,6 +323,8 @@ def _exec_block(
                         "agent": ag.name,
                         "prompt": stmt.data["message"],
                         "approval_request": req,
+                        "resume_idx": idx,
+                        "env": env,
                         "trace": trace,
                         "events": events,
                     }
@@ -330,7 +344,7 @@ def _exec_block(
             child_name = stmt.data["agent"]
             child = by_name[child_name]
             child_args = [
-                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell) for a in stmt.data.get("args", [])
+                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter) for a in stmt.data.get("args", [])
             ]
             trace.append({"op": "spawn", "parent": ag.name, "child": child_name, "args": child_args})
             child_inputs = dict(inputs)
@@ -342,22 +356,22 @@ def _exec_block(
                 "single_approve_remaining": 0,
             }
             sub_res = _exec_agent(
-                child, by_name, "process", child_inputs, child_approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
+                child, by_name, "process", child_inputs, child_approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter
             )
             if sub_res["status"] == "AWAITING_HUMAN":
                 return sub_res
         elif stmt.kind == "emit":
             vals = [
-                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell) for a in stmt.data["args"]
+                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter) for a in stmt.data["args"]
             ]
             ev = {"event": stmt.data["event"], "args": vals}
             events.append(ev)
             trace.append({"op": "emit", **ev})
         elif stmt.kind == "return":
-            return_val = _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell)
+            return_val = _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter)
             return {"status": "COMPLETED", "result": return_val, "returned": True}
         elif stmt.kind == "expr":
-            _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell)
+            _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter)
 
     return {"status": "COMPLETED", "result": return_val, "returned": False}
 
@@ -373,6 +387,8 @@ def _exec_agent(
     budget_state: dict[str, Any],
     sandbox_root: Path | None,
     allow_real_shell: bool = False,
+    model_adapter: Any = None,
+    start_idx: int = 0,
 ) -> dict[str, Any]:
     fn = next((f for f in ag.functions if f.name == fn_name), None)
     if not fn:
@@ -380,7 +396,7 @@ def _exec_agent(
 
     env: dict[str, Any] = dict(inputs)
     return _exec_block(
-        fn.body, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
+        fn.body, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, start_idx
     )
 
 
@@ -393,14 +409,19 @@ def run_source(
     approved_ids: set[str] | list[str] | None = None,
     sandbox_root: Path | None = None,
     allow_real_shell: bool = False,
+    model_adapter: Any = None,
+    checkpoint_path: Path | None = None,
 ) -> dict[str, Any]:
     agents: list[AgentDecl] = parse(source)
     diags = verify_agents(agents)
     if diags:
         raise PactCompileError(diags)
 
+    source_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
     by_name = {ag.name: ag for ag in agents}
     ag = agents[0]
+    start_idx = 0
+    env_inputs: dict[str, Any] = dict(inputs or {})
     trace: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     budget_state: dict[str, Any] = {
@@ -409,16 +430,41 @@ def run_source(
         "cost_usd": 0.0,
         "max_cost_usd": ag.budget.max_cost_usd if ag.budget else None,
     }
+
+    if checkpoint_path is not None and checkpoint_path.exists():
+        ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        if ckpt.get("source_hash") != source_hash:
+            raise RuntimeError("Checkpoint source_hash mismatch: program changed since checkpoint was created")
+        start_idx = int(ckpt.get("resume_idx", 0))
+        env_inputs = dict(ckpt.get("env", env_inputs))
+        budget_state = dict(ckpt.get("budget_state", budget_state))
+        trace = list(ckpt.get("trace", []))
+        events = list(ckpt.get("events", []))
+
     approval_state: dict[str, Any] = {
         "approved_ids": set(approved_ids or ()),
         "single_approve_remaining": 1 if (human_approved and not approved_ids) else 0,
     }
 
     res = _exec_agent(
-        ag, by_name, fn_name, dict(inputs or {}), approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
+        ag, by_name, fn_name, env_inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, start_idx
     )
     if res["status"] == "AWAITING_HUMAN":
-        return res
+        if checkpoint_path is not None and "resume_idx" in res:
+            ckpt_data = {
+                "source_hash": source_hash,
+                "agent": ag.name,
+                "resume_idx": res["resume_idx"],
+                "env": res.get("env", env_inputs),
+                "budget_state": budget_state,
+                "trace": trace,
+                "events": events,
+            }
+            checkpoint_path.write_text(json.dumps(ckpt_data, indent=2), encoding="utf-8")
+        return {k: v for k, v in res.items() if k not in ("resume_idx", "env")}
+
+    if checkpoint_path is not None and checkpoint_path.exists():
+        checkpoint_path.unlink()
 
     trace_hash = hashlib.sha256(json.dumps(trace, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     modes = []
@@ -426,6 +472,8 @@ def run_source(
         modes.append("sandbox_fs_read")
     if allow_real_shell:
         modes.append("sandbox_shell")
+    if model_adapter is not None:
+        modes.append("model_adapter")
     mode_label = "+".join(modes) + "+simulator" if modes else "simulator"
     return {
         "status": "COMPLETED",
