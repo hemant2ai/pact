@@ -43,6 +43,44 @@ class TestPactLanguage(unittest.TestCase):
         codes = {d.code for d in verify_agents(parse(bad))}
         self.assertIn("E001", codes)
 
+    def test_taint_tracking_blocks_untrusted_flow_to_sink(self) -> None:
+        tainted_src = """
+        agent PromptInjected {
+          cap fs.read("/workspace/emails")
+          cap shell.exec("git")
+          budget calls <= 3
+          fn process(doc: Json) -> Result {
+            let email = fs.read("/workspace/emails/inbox.txt")
+            return shell.exec("git", email)
+          }
+        }
+        """
+        codes = {d.code for d in verify_agents(parse(tainted_src))}
+        self.assertIn("E005", codes)
+
+    def test_multi_agent_spawn_and_shared_budget(self) -> None:
+        src = (ROOT / "examples" / "multi_agent_spawn.pact").read_text(encoding="utf-8")
+        res = run_source(src)
+        self.assertEqual(res["status"], "COMPLETED")
+        self.assertEqual(res["shared_calls_used"], 2)
+
+        bad_spawn = """
+        agent Parent {
+          budget calls <= 2
+          fn process(x: Json) -> Result {
+            spawn Child(x)
+          }
+        }
+        agent Child {
+          budget calls <= 5
+          fn process(y: Json) -> Result {
+            return y
+          }
+        }
+        """
+        codes = {d.code for d in verify_agents(parse(bad_spawn))}
+        self.assertIn("E006", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

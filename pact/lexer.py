@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-KEYWORDS = {"agent", "cap", "budget", "fn", "let", "require_human", "emit", "when", "return", "true", "false"}
+KEYWORDS = {"agent", "cap", "budget", "fn", "let", "require_human", "emit", "when", "return", "spawn", "true", "false"}
 
 
 @dataclass(frozen=True, slots=True)

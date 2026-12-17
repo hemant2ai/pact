@@ -11,6 +11,8 @@ Traditional languages let any function call `fs.read("/etc/passwd")`, `net.post(
 
 - **`cap` Declarations (`E002`, `E003`):** Every side-effecting call (`fs.*`, `net.*`, `shell.*`, `pay.*`, `db.*`) must be declared with an explicit scope—or compilation fails closed.
 - **`budget` Bounds (`E001`, `E004`):** Agents cannot compile without an explicit `calls <= N` / `cost_usd <= X` budget.
+- **Compile-Time Taint Flow (`E005`):** Data from untrusted sources (`fs.read`, `net.get`, `web.fetch`, `mail.read`) cannot flow into sensitive sinks (`shell.*`, `pay.*`, `db.write`, `net.post`) without `sanitize()` or `require_human()`.
+- **Multi-Agent `spawn` with Shared Budgets (`E006`):** Parent agents can `spawn` child agents; child budgets cannot exceed parent bounds and share the runtime call counter.
 - **`require_human` Gates:** Built-in pause/resume checkpointing (`AWAITING_HUMAN` → `COMPLETED`) with SHA-256 execution trace hashes.
 
 ---

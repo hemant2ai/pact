@@ -17,7 +17,7 @@ class PactCompileError(RuntimeError):
         super().__init__(msg)
 
 
-def _eval_expr(expr: dict[str, Any], env: dict[str, Any], trace: list[dict[str, Any]]) -> Any:
+def _eval_expr(expr: dict[str, Any], env: dict[str, Any], trace: list[dict[str, Any]], budget_state: dict[str, int]) -> Any:
     t = expr["type"]
     if t in ("str", "num", "bool"):
         return expr["value"]
@@ -30,17 +30,25 @@ def _eval_expr(expr: dict[str, Any], env: dict[str, Any], trace: list[dict[str, 
         return cur
     if t == "call":
         target = expr["target"]
-        args = [_eval_expr(a, env, trace) for a in expr["args"]]
+        args = [_eval_expr(a, env, trace, budget_state) for a in expr["args"]]
+        if target == "sanitize":
+            val = args[0] if args else ""
+            trace.append({"op": "sanitize", "value": val})
+            return f"sanitized:{val}"
+        if budget_state["max_calls"] is not None:
+            budget_state["calls"] += 1
+            if budget_state["calls"] > budget_state["max_calls"]:
+                raise RuntimeError(f"Shared budget exceeded: {budget_state['calls']} > {budget_state['max_calls']}")
         trace.append({"op": "call", "target": target, "args": args})
         return f"ok:{target}({','.join(map(str, args))})"
     return None
 
 
-def _eval_cond(cond: dict[str, Any] | None, env: dict[str, Any], trace: list[dict[str, Any]]) -> bool:
+def _eval_cond(cond: dict[str, Any] | None, env: dict[str, Any], trace: list[dict[str, Any]], budget_state: dict[str, int]) -> bool:
     if cond is None:
         return True
-    lval = _eval_expr(cond["left"], env, trace)
-    rval = _eval_expr(cond["right"], env, trace)
+    lval = _eval_expr(cond["left"], env, trace, budget_state)
+    rval = _eval_expr(cond["right"], env, trace, budget_state)
     op = cond["op"]
     if op == ">":
         return lval > rval
@@ -57,6 +65,62 @@ def _eval_cond(cond: dict[str, Any] | None, env: dict[str, Any], trace: list[dic
     return False
 
 
+def _exec_agent(
+    ag: AgentDecl,
+    by_name: dict[str, AgentDecl],
+    fn_name: str,
+    inputs: dict[str, Any],
+    human_approved: bool,
+    trace: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    budget_state: dict[str, int],
+) -> dict[str, Any]:
+    fn = next((f for f in ag.functions if f.name == fn_name), None)
+    if not fn:
+        raise RuntimeError(f"Function '{fn_name}' not found in agent '{ag.name}'")
+
+    env: dict[str, Any] = dict(inputs)
+    return_val: Any = None
+
+    for stmt in fn.body:
+        if stmt.kind == "let":
+            env[stmt.data["name"]] = _eval_expr(stmt.data["expr"], env, trace, budget_state)
+        elif stmt.kind == "require_human":
+            if _eval_cond(stmt.data["cond"], env, trace, budget_state) and not human_approved:
+                trace.append({"op": "require_human", "agent": ag.name, "message": stmt.data["message"], "status": "PAUSED"})
+                return {
+                    "status": "AWAITING_HUMAN",
+                    "agent": ag.name,
+                    "prompt": stmt.data["message"],
+                    "trace": trace,
+                    "events": events,
+                }
+            trace.append({"op": "require_human", "agent": ag.name, "message": stmt.data["message"], "status": "APPROVED"})
+        elif stmt.kind == "spawn":
+            child_name = stmt.data["agent"]
+            child = by_name[child_name]
+            child_args = [_eval_expr(a, env, trace, budget_state) for a in stmt.data.get("args", [])]
+            trace.append({"op": "spawn", "parent": ag.name, "child": child_name, "args": child_args})
+            child_inputs = dict(inputs)
+            if child.functions and child.functions[0].params and child_args:
+                child_inputs[child.functions[0].params[0][0]] = child_args[0]
+            sub_res = _exec_agent(child, by_name, "process", child_inputs, human_approved, trace, events, budget_state)
+            if sub_res["status"] == "AWAITING_HUMAN":
+                return sub_res
+        elif stmt.kind == "emit":
+            vals = [_eval_expr(a, env, trace, budget_state) for a in stmt.data["args"]]
+            ev = {"event": stmt.data["event"], "args": vals}
+            events.append(ev)
+            trace.append({"op": "emit", **ev})
+        elif stmt.kind == "return":
+            return_val = _eval_expr(stmt.data["expr"], env, trace, budget_state)
+            break
+        elif stmt.kind == "expr":
+            _eval_expr(stmt.data["expr"], env, trace, budget_state)
+
+    return {"status": "COMPLETED", "result": return_val}
+
+
 def run_source(
     source: str,
     *,
@@ -69,46 +133,22 @@ def run_source(
     if diags:
         raise PactCompileError(diags)
 
+    by_name = {ag.name: ag for ag in agents}
     ag = agents[0]
-    fn = next((f for f in ag.functions if f.name == fn_name), None)
-    if not fn:
-        raise RuntimeError(f"Function '{fn_name}' not found in agent '{ag.name}'")
-
-    env: dict[str, Any] = dict(inputs or {})
     trace: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
-    return_val: Any = None
+    budget_state = {"calls": 0, "max_calls": ag.budget.max_calls if ag.budget else None}
 
-    for stmt in fn.body:
-        if stmt.kind == "let":
-            env[stmt.data["name"]] = _eval_expr(stmt.data["expr"], env, trace)
-        elif stmt.kind == "require_human":
-            if _eval_cond(stmt.data["cond"], env, trace) and not human_approved:
-                trace.append({"op": "require_human", "message": stmt.data["message"], "status": "PAUSED"})
-                return {
-                    "status": "AWAITING_HUMAN",
-                    "agent": ag.name,
-                    "prompt": stmt.data["message"],
-                    "trace": trace,
-                    "events": events,
-                }
-            trace.append({"op": "require_human", "message": stmt.data["message"], "status": "APPROVED"})
-        elif stmt.kind == "emit":
-            vals = [_eval_expr(a, env, trace) for a in stmt.data["args"]]
-            ev = {"event": stmt.data["event"], "args": vals}
-            events.append(ev)
-            trace.append({"op": "emit", **ev})
-        elif stmt.kind == "return":
-            return_val = _eval_expr(stmt.data["expr"], env, trace)
-            break
-        elif stmt.kind == "expr":
-            _eval_expr(stmt.data["expr"], env, trace)
+    res = _exec_agent(ag, by_name, fn_name, dict(inputs or {}), human_approved, trace, events, budget_state)
+    if res["status"] == "AWAITING_HUMAN":
+        return res
 
     trace_hash = hashlib.sha256(json.dumps(trace, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {
         "status": "COMPLETED",
         "agent": ag.name,
-        "result": return_val,
+        "result": res["result"],
+        "shared_calls_used": budget_state["calls"],
         "events": events,
         "trace": trace,
         "trace_hash": trace_hash,

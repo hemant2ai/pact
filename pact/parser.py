@@ -211,6 +211,17 @@ class Parser:
                     self.advance()
             self.expect(")")
             return Stmt("emit", {"event": event, "args": args}, tok.line)
+        if tok.kind == "spawn":
+            self.advance()
+            target_agent = self.expect("IDENT").value
+            self.expect("(")
+            args = []
+            while self.peek().kind != ")":
+                args.append(self.parse_expr())
+                if self.peek().kind == ",":
+                    self.advance()
+            self.expect(")")
+            return Stmt("spawn", {"agent": target_agent, "args": args}, tok.line)
         if tok.kind == "return":
             self.advance()
             expr = self.parse_expr()
