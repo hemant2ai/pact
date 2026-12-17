@@ -1,0 +1,52 @@
+"""CLI for pact: check (compile-time verify) and run .pact agent programs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from pact.checker import verify_agents  # noqa: E402
+from pact.parser import parse  # noqa: E402
+from pact.runtime import PactCompileError, run_source  # noqa: E402
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="pact — Capability-Safe Agent Language CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_check = sub.add_parser("check", help="Statically verify capabilities and budgets")
+    p_check.add_argument("file", type=Path)
+
+    p_run = sub.add_parser("run", help="Verify and execute a .pact file")
+    p_run.add_argument("file", type=Path)
+    p_run.add_argument("--fn", default="process")
+    p_run.add_argument("--inputs", default="{}")
+    p_run.add_argument("--approve", action="store_true", help="Approve require_human gates")
+
+    args = parser.parse_args()
+    source = args.file.read_text(encoding="utf-8")
+
+    if args.cmd == "check":
+        diags = verify_agents(parse(source))
+        if diags:
+            for d in diags:
+                print(f"[{d.code}] line {d.line}: {d.message}", file=sys.stderr)
+            sys.exit(1)
+        print("OK: All capabilities, scopes, and budgets verified.")
+    elif args.cmd == "run":
+        try:
+            res = run_source(source, fn_name=args.fn, inputs=json.loads(args.inputs), human_approved=args.approve)
+            print(json.dumps(res, indent=2))
+        except PactCompileError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
