@@ -460,6 +460,15 @@ class TestPactLanguage(unittest.TestCase):
             fs_calls = [t for t in resumed["trace"] if t.get("op") == "call" and t.get("target") == "fs.read"]
             self.assertEqual(len(fs_calls), 1)
 
+            # Expired checkpoint must be rejected
+            self.assertIn("run_id", paused["approval_request"])
+            self.assertIn("nonce", paused["approval_request"])
+            self.assertIn("expires_at", paused["approval_request"])
+            ckpt_exp = Path(tmp) / "expired.ckpt.json"
+            p_exp = run_source(inv_src, inputs={"doc": {"amount": 7500}}, checkpoint_path=ckpt_exp, approval_ttl_seconds=-1)
+            with self.assertRaises(RuntimeError):
+                run_source(inv_src, approved_ids=[p_exp["approval_request"]["approval_id"]], checkpoint_path=ckpt_exp)
+
     def test_isolated_worker_strips_secrets_and_reads_sandbox(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

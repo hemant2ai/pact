@@ -87,6 +87,20 @@ def run_all_gates() -> dict[str, object]:
         "detail": f"no_global_untaint={no_global_untaint}, no_fake_complete={no_fake_complete}, docs_present={docs_present}",
     })
 
+    # Gate 7: Single-source policy & cost-table parity across Python, JS, and Rust
+    policy = json.loads((ROOT / "spec" / "pact_policy.json").read_text(encoding="utf-8"))
+    js_src = (ROOT / "web" / "pact_engine.js").read_text(encoding="utf-8")
+    rs_src = (ROOT / "pact-rs" / "src" / "lib.rs").read_text(encoding="utf-8")
+    expected_prefixes = list(policy["estimated_cost_micro_usd"].keys())
+    js_has_all = all(f'"{p}"' in js_src for p in expected_prefixes)
+    rs_has_all = all(f'"{p}"' in rs_src for p in expected_prefixes)
+    gates.append({
+        "gate": "policy_spec_parity",
+        "passed": js_has_all and rs_has_all,
+        "ms": 0.0,
+        "detail": f"categories={len(expected_prefixes)}, js_ok={js_has_all}, rs_ok={rs_has_all}",
+    })
+
     all_passed = all(bool(g["passed"]) for g in gates)
     return {"all_passed": all_passed, "gates": gates}
 

@@ -7,24 +7,17 @@ import json
 import math
 import os
 import re
+import secrets
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
-from pact.checker import verify_agents
+from pact.checker import ESTIMATED_COST_MICRO_USD, verify_agents
 from pact.parser import AgentDecl, parse
 from pact.sandbox_worker import run_isolated_tool, stripped_env
 
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-
-ESTIMATED_TOOL_COST_USD = {
-    "fs.": 0.01,
-    "db.": 0.02,
-    "model.": 0.03,
-    "net.": 0.05,
-    "pay.": 0.10,
-    "shell.": 0.10,
-}
 
 
 class PactCompileError(RuntimeError):
@@ -34,11 +27,15 @@ class PactCompileError(RuntimeError):
         super().__init__(msg)
 
 
-def _tool_cost(target: str) -> float:
-    for prefix, cost in ESTIMATED_TOOL_COST_USD.items():
+def _tool_cost_micro(target: str) -> int:
+    for prefix, cost in ESTIMATED_COST_MICRO_USD.items():
         if target.startswith(prefix):
             return cost
-    return 0.01
+    raise RuntimeError(f"Unknown tool cost category for '{target}' (fail-closed)")
+
+
+def _tool_cost(target: str) -> float:
+    return _tool_cost_micro(target) / 1_000_000
 
 
 def _validate_contract(val: Any, contract: str) -> Any:
@@ -117,13 +114,18 @@ def _eval_expr(
             if budget_state["calls"] > budget_state["max_calls"]:
                 raise RuntimeError(f"Shared call budget exceeded: {budget_state['calls']} > {budget_state['max_calls']}")
 
-        cost = _tool_cost(target)
-        if budget_state["max_cost_usd"] is not None:
-            budget_state["cost_usd"] = round(budget_state["cost_usd"] + cost, 6)
-            if budget_state["cost_usd"] > budget_state["max_cost_usd"]:
+        cost_micro = _tool_cost_micro(target)
+        cost = cost_micro / 1_000_000
+        if budget_state["max_cost_micro_usd"] is not None:
+            budget_state["cost_micro_usd"] += cost_micro
+            budget_state["cost_usd"] = budget_state["cost_micro_usd"] / 1_000_000
+            if budget_state["cost_micro_usd"] > budget_state["max_cost_micro_usd"]:
                 raise RuntimeError(
                     f"Shared cost_usd budget exceeded: {budget_state['cost_usd']} > {budget_state['max_cost_usd']}"
                 )
+        else:
+            budget_state["cost_micro_usd"] += cost_micro
+            budget_state["cost_usd"] = budget_state["cost_micro_usd"] / 1_000_000
 
         if target == "fs.read" and sandbox_root is not None and args:
             if isolated:
@@ -338,6 +340,9 @@ def _exec_block(
                 if not approved:
                     req = {
                         "approval_id": approval_id,
+                        "run_id": approval_state["run_id"],
+                        "nonce": secrets.token_hex(6),
+                        "expires_at": int(time.time()) + approval_state["ttl_seconds"],
                         "agent": ag.name,
                         "prompt": stmt.data["message"],
                         "context": ctx,
@@ -380,6 +385,8 @@ def _exec_block(
             child_approval_state = {
                 "approved_ids": approval_state["approved_ids"],
                 "single_approve_remaining": 0,
+                "run_id": approval_state["run_id"],
+                "ttl_seconds": approval_state["ttl_seconds"],
             }
             sub_res = _exec_agent(
                 child, by_name, "process", child_inputs, child_approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, 0, isolated
@@ -439,6 +446,7 @@ def run_source(
     model_adapter: Any = None,
     checkpoint_path: Path | None = None,
     isolated: bool = False,
+    approval_ttl_seconds: int = 300,
 ) -> dict[str, Any]:
     agents: list[AgentDecl] = parse(source)
     diags = verify_agents(agents)
@@ -452,17 +460,24 @@ def run_source(
     env_inputs: dict[str, Any] = dict(inputs or {})
     trace: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
+    max_cost_usd = ag.budget.max_cost_usd if ag.budget else None
     budget_state: dict[str, Any] = {
         "calls": 0,
         "max_calls": ag.budget.max_calls if ag.budget else None,
         "cost_usd": 0.0,
-        "max_cost_usd": ag.budget.max_cost_usd if ag.budget else None,
+        "cost_micro_usd": 0,
+        "max_cost_usd": max_cost_usd,
+        "max_cost_micro_usd": round(max_cost_usd * 1_000_000) if max_cost_usd is not None else None,
     }
+    run_id = secrets.token_hex(6)
 
     if checkpoint_path is not None and checkpoint_path.exists():
         ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         if ckpt.get("source_hash") != source_hash:
             raise RuntimeError("Checkpoint source_hash mismatch: program changed since checkpoint was created")
+        if ckpt.get("expires_at") is not None and time.time() > float(ckpt["expires_at"]):
+            raise RuntimeError("Checkpoint approval expired")
+        run_id = str(ckpt.get("run_id", run_id))
         start_idx = int(ckpt.get("resume_idx", 0))
         env_inputs = dict(ckpt.get("env", env_inputs))
         budget_state = dict(ckpt.get("budget_state", budget_state))
@@ -472,6 +487,8 @@ def run_source(
     approval_state: dict[str, Any] = {
         "approved_ids": set(approved_ids or ()),
         "single_approve_remaining": 1 if (human_approved and not approved_ids) else 0,
+        "run_id": run_id,
+        "ttl_seconds": approval_ttl_seconds,
     }
 
     res = _exec_agent(
@@ -481,6 +498,8 @@ def run_source(
         if checkpoint_path is not None and "resume_idx" in res:
             ckpt_data = {
                 "source_hash": source_hash,
+                "run_id": run_id,
+                "expires_at": res["approval_request"]["expires_at"],
                 "agent": ag.name,
                 "resume_idx": res["resume_idx"],
                 "env": res.get("env", env_inputs),

@@ -2,25 +2,29 @@
 
 from __future__ import annotations
 
+import json
 import posixpath
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from pact.parser import AgentDecl, Stmt
 
-SIDE_EFFECT_PREFIXES = ("fs.", "net.", "shell.", "pay.", "db.", "model.", "memory.")
-UNTRUSTED_SOURCES = ("fs.read", "net.get", "net.fetch", "web.fetch", "mail.read", "model.reason", "model.plan", "memory.read")
-SENSITIVE_SINKS = ("shell.", "pay.", "db.write", "db.delete", "net.post", "memory.write")
-VALIDATOR_CONTRACTS = {"identifier", "int", "amount", "json", "url"}
+_POLICY_PATH = Path(__file__).resolve().parent.parent / "spec" / "pact_policy.json"
+_POLICY = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
+
+SIDE_EFFECT_PREFIXES = tuple(_POLICY["side_effect_prefixes"])
+UNTRUSTED_SOURCES = tuple(_POLICY["untrusted_sources"])
+SENSITIVE_SINKS = tuple(_POLICY["sensitive_sinks"])
+VALIDATOR_CONTRACTS = set(_POLICY["validator_contracts"])
 SINK_ALLOWED_CONTRACTS: dict[str, set[str]] = {
-    "shell.": {"identifier", "int"},
-    "pay.": {"amount", "int", "identifier"},
-    "db.write": {"identifier", "int", "json"},
-    "db.delete": {"identifier", "int"},
-    "net.post": {"json", "identifier", "url"},
-    "memory.write": {"identifier", "int", "json"},
+    k: set(v) for k, v in _POLICY["sink_allowed_contracts"].items()
+}
+ESTIMATED_COST_MICRO_USD: dict[str, int] = dict(_POLICY["estimated_cost_micro_usd"])
+ESTIMATED_TOOL_COST_USD: dict[str, float] = {
+    k: v / 1_000_000 for k, v in ESTIMATED_COST_MICRO_USD.items()
 }
 
 
@@ -142,28 +146,28 @@ ESTIMATED_TOOL_COST_USD = {
 }
 
 
-def _static_tool_cost(target: str) -> float:
-    for prefix, cost in ESTIMATED_TOOL_COST_USD.items():
+def _static_tool_cost_micro(target: str) -> int:
+    for prefix, cost in ESTIMATED_COST_MICRO_USD.items():
         if target.startswith(prefix):
             return cost
-    return 0.01
+    raise ValueError(f"Unknown tool cost category for '{target}' (fail-closed)")
 
 
-def _static_block_cost(stmts: list[Stmt], by_name: dict[str, AgentDecl], visiting: set[str]) -> float:
-    total = 0.0
+def _static_block_cost_micro(stmts: list[Stmt], by_name: dict[str, AgentDecl], visiting: set[str]) -> int:
+    total = 0
     for stmt in stmts:
         if stmt.kind == "if":
             total += max(
-                _static_block_cost(stmt.data["then"], by_name, visiting),
-                _static_block_cost(stmt.data["else"], by_name, visiting),
+                _static_block_cost_micro(stmt.data["then"], by_name, visiting),
+                _static_block_cost_micro(stmt.data["else"], by_name, visiting),
             )
             continue
         if stmt.kind == "repeat":
-            total += int(stmt.data["count"]) * _static_block_cost(stmt.data["body"], by_name, visiting)
+            total += int(stmt.data["count"]) * _static_block_cost_micro(stmt.data["body"], by_name, visiting)
             continue
         for target, _, _ in _stmt_calls(stmt):
             if target.startswith(SIDE_EFFECT_PREFIXES):
-                total = round(total + _static_tool_cost(target), 6)
+                total += _static_tool_cost_micro(target)
         if stmt.kind == "spawn":
             child_name = stmt.data["agent"]
             if child_name not in visiting:
@@ -171,8 +175,12 @@ def _static_block_cost(stmts: list[Stmt], by_name: dict[str, AgentDecl], visitin
                 if child:
                     child_fn = next((f for f in child.functions if f.name == "process"), None)
                     if child_fn:
-                        total = round(total + _static_block_cost(child_fn.body, by_name, visiting | {child_name}), 6)
+                        total += _static_block_cost_micro(child_fn.body, by_name, visiting | {child_name})
     return total
+
+
+def _static_block_cost(stmts: list[Stmt], by_name: dict[str, AgentDecl], visiting: set[str]) -> float:
+    return _static_block_cost_micro(stmts, by_name, visiting) / 1_000_000
 
 
 def _static_fn_calls(fn: Any, by_name: dict[str, AgentDecl], visiting: set[str]) -> tuple[int, bool]:
@@ -485,8 +493,10 @@ def verify_agents(agents: list[AgentDecl]) -> list[CheckDiagnostic]:
                     )
                 )
             if ag.budget and ag.budget.max_cost_usd is not None:
-                est_cost = _static_block_cost(fn.body, by_name, {ag.name})
-                if est_cost > ag.budget.max_cost_usd:
+                est_micro = _static_block_cost_micro(fn.body, by_name, {ag.name})
+                max_micro = round(ag.budget.max_cost_usd * 1_000_000)
+                if est_micro > max_micro:
+                    est_cost = est_micro / 1_000_000
                     diags.append(
                         CheckDiagnostic(
                             "E004",

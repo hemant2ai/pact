@@ -1,14 +1,14 @@
-# `pact` Language Specification & Threat Model (v0.2 Research Prototype)
+# `pact` Language Specification & Threat Model (v0.4 Verification Integrity)
 
 ## 1. Positioning & Honest Scope
-`pact` is a **safety-oriented research prototype** exploring how AI agent workflows can declare explicit capabilities, resource budgets, sink-typed data validation, and scoped human-approval gates.
+`pact` is a **safety-oriented research prototype** exploring how AI agent workflows can declare explicit capabilities, resource budgets, sink-typed data validation, and operation-bound human-approval gates.
 
 It currently consists of:
-- A zero-dependency **lexer, recursive-descent parser, and static verifier** (`pact/lexer.py`, `pact/parser.py`, `pact/checker.py`).
-- A **deterministic simulator** (`pact/runtime.py`) with an optional **local `fs.read` sandbox** (`--sandbox-root`).
-- A **1:1 JavaScript port** (`web/pact_engine.js`) powering the browser playground, verified against Python via `tests/shared_fixtures.json`.
+- A zero-dependency **lexer, recursive-descent parser, static verifier, and typed IR emitter** (`pact/lexer.py`, `pact/parser.py`, `pact/checker.py`, `pact/ir.py`).
+- A **deterministic simulator** (`pact/runtime.py`) with optional `--sandbox-root` (`fs.read` with `O_NOFOLLOW` on POSIX), `--allow-real-shell` (`shell=False`), `--isolate` (stripped-env worker subprocess — **not** an OS/container security sandbox), and `--checkpoint` durable pause/resume.
+- A **1:1 JavaScript port** (`web/pact_engine.js`) powering the browser playground and a zero-dependency **Rust compiler frontend** (`pact-rs/`), both verified against Python via `tests/shared_fixtures.json` and `spec/pact_policy.json`.
 
-**What it is NOT:** `pact` is not a general-purpose systems language, not a production runtime, and does not isolate real `net.*`, `shell.*`, `pay.*`, or `db.*` side effects (all non-`fs.read` tool calls return `sim:...` placeholders).
+**What it is NOT:** `pact` is not a production OS/container sandbox, and `net.*`, `pay.*`, `db.*`, and `memory.*` execute as simulator placeholders (`sim:...`).
 
 ---
 
@@ -75,21 +75,21 @@ Generic `sanitize()` is rejected (`E007`) because safety depends on the destinat
 
 1. **Static max call analysis (`E004`):** Counts side-effecting calls per function body against `budget calls`.
 2. **Runtime call counting:** Counts executed side-effecting calls across parent + `spawn`ed child agents against the root agent's `max_calls`.
-3. **Estimated cost accounting:** Assigns fixed prototype weights (`fs.` = `$0.01`, `db.` = `$0.02`, `net.` = `$0.05`, `pay.`/`shell.` = `$0.10`) to compute `estimated_cost_usd`. This is **not** provider-reported API billing.
+3. **Estimated cost accounting (integer micro-USD):** Uses `spec/pact_policy.json` (`fs.` = `$0.01`, `memory.` = `$0.01`, `db.` = `$0.02`, `model.` = `$0.03`, `net.` = `$0.05`, `pay.`/`shell.` = `$0.10`) in integer micro-USD (`1_000_000` = `$1.00`) to avoid floating-point rounding drift. This is **not** provider-reported API billing.
 
 ---
 
 ## 6. Scoped Human Approval (`require_human`)
 
-- When a `require_human` condition evaluates to `true`, the runtime computes a deterministic `approval_id` bound to `(agent, message, resolved_context)` and pauses with `AWAITING_HUMAN` + `approval_request`.
-- `--approve-id <id>` authorizes only that exact gate.
-- `--approve` authorizes **at most one** gate so a single flag cannot silently bypass downstream gates or spawned agents.
+- `require_human` **never clears taint** on variables for subsequent statements; it only authorizes the single immediately-following statement's gated variables (`one_shot_approved`), while keeping variables tainted for all later sinks.
+- At runtime, `require_human` computes an `approval_id` bound to `(agent, message, resolved_context, next_operation)`, plus a `run_id`, `nonce`, and `expires_at` (`300s` default TTL).
+- Consumed `approval_id` tokens are discarded to block replay, `--checkpoint` enforces expiry and `source_hash` integrity, and spawned child agents never inherit `--approve`.
 
 ---
 
 ## 7. Threat Model & Known Limitations
 
-- **Assumes** `.pact` programs are statically checked before execution; `pact` does not yet constrain free-form LLM tool selection outside `.pact` source.
-- **No general loops, arbitrary `if/else` branching, or static type checking** of `Json`/`Result` annotations yet.
-- **No process/container isolation:** All execution runs in one Python (or browser JS) process; `trace_hash` is an unsigned SHA-256 digest, not a cryptographic signature.
-- **Non-`fs.read` tools are simulated** (`sim:...`).
+- **Assumes** `.pact` programs are statically checked before execution; `pact` treats `model.reason` / `model.plan` and `memory.read` outputs as `Tainted` (`E005`).
+- **No unbounded `while` loops** (by design, to keep static call/cost budgets decidable); `Json` structural schemas are not deeply checked at compile time.
+- **`--isolate` is not an OS/container sandbox:** It strips secret environment variables in a worker subprocess, but shares the OS user and lacks network/syscall/cgroups isolation; Windows lacks `O_NOFOLLOW` for intermediate-directory TOCTOU protection.
+- **Simulated tools:** `net.*`, `pay.*`, `db.*`, and `memory.*` return `sim:...` placeholders.
