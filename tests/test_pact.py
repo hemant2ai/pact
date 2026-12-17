@@ -274,6 +274,59 @@ class TestPactLanguage(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             run_source(ok_src, fn_name="nonexistent")
 
+    def test_approval_tampering_replay_and_child_isolation(self) -> None:
+        src = (ROOT / "examples" / "invoice_agent.pact").read_text(encoding="utf-8")
+        p1 = run_source(src, inputs={"doc": {"amount": 7500}})
+        self.assertEqual(p1["status"], "AWAITING_HUMAN")
+        id_7500 = p1["approval_request"]["approval_id"]
+        self.assertEqual(p1["approval_request"]["operation"]["target"], "pay.transfer")
+        self.assertEqual(p1["approval_request"]["operation"]["args"], ["vendor-allowlist", 7500])
+
+        # Parameter tampering: reusing id_7500 for amount 9000 must still pause!
+        tampered = run_source(src, inputs={"doc": {"amount": 9000}}, approved_ids=[id_7500])
+        self.assertEqual(tampered["status"], "AWAITING_HUMAN")
+        self.assertNotEqual(tampered["approval_request"]["approval_id"], id_7500)
+
+        # Replay: two identical gates cannot both be cleared by a single approval_id
+        dup_gates = """
+        agent ReplayTest {
+          cap pay.transfer("vendor-allowlist")
+          budget calls <= 4, cost_usd <= 0.50
+          fn process(doc: Json) -> Result {
+            require_human("Pay") when doc.amount > 100
+            let a = pay.transfer("vendor-allowlist", doc.amount)
+            require_human("Pay") when doc.amount > 100
+            return pay.transfer("vendor-allowlist", doc.amount)
+          }
+        }
+        """
+        g1 = run_source(dup_gates, inputs={"doc": {"amount": 500}})
+        g1_id = g1["approval_request"]["approval_id"]
+        g2 = run_source(dup_gates, inputs={"doc": {"amount": 500}}, approved_ids=[g1_id])
+        self.assertEqual(g2["status"], "AWAITING_HUMAN")
+
+        # Child agent must NOT inherit parent's --approve (human_approved=True)
+        spawn_gate = """
+        agent Parent {
+          budget calls <= 3, cost_usd <= 0.50
+          fn process(doc: Json) -> Result {
+            spawn Child(doc)
+            return doc
+          }
+        }
+        agent Child {
+          cap pay.transfer("vendor-allowlist")
+          budget calls <= 2, cost_usd <= 0.25
+          fn process(doc: Json) -> Result {
+            require_human("Child transfer") when doc.amount > 100
+            return pay.transfer("vendor-allowlist", doc.amount)
+          }
+        }
+        """
+        child_paused = run_source(spawn_gate, inputs={"doc": {"amount": 500}}, human_approved=True)
+        self.assertEqual(child_paused["status"], "AWAITING_HUMAN")
+        self.assertEqual(child_paused["agent"], "Child")
+
 
 if __name__ == "__main__":
     unittest.main()

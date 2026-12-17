@@ -86,5 +86,15 @@
     "name": "malformed_invalid_when_op",
     "source": "agent BadWhen {\n  budget calls <= 1\n  fn process(doc: Json) -> Result {\n    require_human(\"Check\") when doc.amount + 5\n    return doc\n  }\n}",
     "expect_parse_error": true
+  },
+  {
+    "name": "aggregate_spawn_calls_overflow",
+    "source": "agent Parent {\n  cap fs.read(\"/workspace/a\")\n  budget calls <= 2\n  fn process(doc: Json) -> Result {\n    let a = fs.read(\"/workspace/a/1.txt\")\n    spawn Child(doc)\n    return a\n  }\n}\nagent Child {\n  cap db.write(\"ledger\")\n  budget calls <= 2\n  fn process(x: Json) -> Result {\n    let r1 = db.write(\"ledger\", \"1\")\n    let r2 = db.write(\"ledger\", \"2\")\n    return r2\n  }\n}",
+    "expect_diag_codes": ["E004"]
+  },
+  {
+    "name": "cyclic_spawn_disallowed",
+    "source": "agent A {\n  budget calls <= 2\n  fn process(x: Json) -> Result {\n    spawn B(x)\n    return x\n  }\n}\nagent B {\n  budget calls <= 2\n  fn process(y: Json) -> Result {\n    spawn A(y)\n    return y\n  }\n}",
+    "expect_diag_codes": ["E006", "E006"]
   }
 ]

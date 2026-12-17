@@ -96,6 +96,26 @@ def _expr_is_tainted(expr: dict[str, Any], tainted_vars: set[str]) -> bool:
     return False
 
 
+def _static_fn_calls(fn: Any, by_name: dict[str, AgentDecl], visiting: set[str]) -> tuple[int, bool]:
+    """Return (worst_case_calls, has_cycle) for a function including spawned child agents."""
+    total = 0
+    for stmt in fn.body:
+        for target, _, _ in _stmt_calls(stmt):
+            if target.startswith(SIDE_EFFECT_PREFIXES):
+                total += 1
+        if stmt.kind == "spawn":
+            child_name = stmt.data["agent"]
+            if child_name in visiting:
+                return total, True
+            child = by_name.get(child_name)
+            if child:
+                child_fn = next((f for f in child.functions if f.name == "process"), None)
+                if child_fn:
+                    sub_calls, cyc = _static_fn_calls(child_fn, by_name, visiting | {child_name})
+                    total += sub_calls
+                    if cyc:
+                        return total, True
+    return total, False
 def _allowed_contracts_for_sink(target: str) -> set[str] | None:
     for prefix, allowed in SINK_ALLOWED_CONTRACTS.items():
         if target.startswith(prefix):
@@ -172,6 +192,15 @@ def verify_agents(agents: list[AgentDecl]) -> list[CheckDiagnostic]:
                     if not child:
                         diags.append(CheckDiagnostic("E006", f"Unknown spawned agent '{child_name}'.", stmt.line))
                     else:
+                        if child_name == ag.name:
+                            diags.append(CheckDiagnostic("E006", f"Cyclic self-spawn in agent '{ag.name}' is disallowed.", stmt.line))
+                        else:
+                            child_fn = next((f for f in child.functions if f.name == "process"), None)
+                            if child_fn:
+                                sub_calls, cyc = _static_fn_calls(child_fn, by_name, {ag.name, child_name})
+                                if cyc:
+                                    diags.append(CheckDiagnostic("E006", f"Cyclic spawn chain involving '{child_name}' is disallowed.", stmt.line))
+                                call_count += sub_calls
                         if ag.budget and child.budget:
                             if (
                                 ag.budget.max_calls is not None

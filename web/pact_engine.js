@@ -462,6 +462,31 @@ function exprIsTainted(expr, taintedVars) {
   return false;
 }
 
+function staticFnCalls(fn, byName, visiting) {
+  let total = 0;
+  for (const stmt of fn.body) {
+    for (const [target] of stmtCalls(stmt)) {
+      if (SIDE_EFFECT_PREFIXES.some((p) => target.startsWith(p))) total += 1;
+    }
+    if (stmt.kind === "spawn") {
+      const childName = stmt.data.agent;
+      if (visiting.has(childName)) return [total, true];
+      const child = byName.get(childName);
+      if (child) {
+        const childFn = child.functions.find((f) => f.name === "process");
+        if (childFn) {
+          const nextVisit = new Set(visiting);
+          nextVisit.add(childName);
+          const [subCalls, cyc] = staticFnCalls(childFn, byName, nextVisit);
+          total += subCalls;
+          if (cyc) return [total, true];
+        }
+      }
+    }
+  }
+  return [total, false];
+}
+
 function allowedContractsForSink(target) {
   for (const [prefix, allowed] of Object.entries(SINK_ALLOWED_CONTRACTS)) {
     if (target.startsWith(prefix)) return allowed;
@@ -536,6 +561,18 @@ export function verifyAgents(agents) {
           if (!child) {
             diags.push({ code: "E006", message: `Unknown spawned agent '${childName}'.`, line: stmt.line });
           } else {
+            if (childName === ag.name) {
+              diags.push({ code: "E006", message: `Cyclic self-spawn in agent '${ag.name}' is disallowed.`, line: stmt.line });
+            } else {
+              const childFn = child.functions.find((f) => f.name === "process");
+              if (childFn) {
+                const [subCalls, cyc] = staticFnCalls(childFn, byName, new Set([ag.name, childName]));
+                if (cyc) {
+                  diags.push({ code: "E006", message: `Cyclic spawn chain involving '${childName}' is disallowed.`, line: stmt.line });
+                }
+                callCount += subCalls;
+              }
+            }
             if (ag.budget && child.budget) {
               if (ag.budget.max_calls !== null && child.budget.max_calls !== null && child.budget.max_calls > ag.budget.max_calls) {
                 diags.push({
@@ -738,13 +775,46 @@ function evalCond(cond, env, trace, budgetState) {
   }
 }
 
+function previewExpr(expr, env) {
+  if (!expr) return null;
+  if (expr.type === "str" || expr.type === "num" || expr.type === "bool") return expr.value;
+  if (expr.type === "var") {
+    const parts = expr.name.split(".");
+    let cur = env[parts[0]];
+    for (let i = 1; i < parts.length; i += 1) {
+      cur = cur && typeof cur === "object" ? cur[parts[i]] : undefined;
+    }
+    return cur;
+  }
+  if (expr.type === "call") {
+    return { call: expr.target, args: (expr.args || []).map((a) => previewExpr(a, env)) };
+  }
+  return null;
+}
+
+function previewNextOperation(stmt, env) {
+  if (!stmt) return null;
+  if (stmt.kind === "let" || stmt.kind === "return" || stmt.kind === "expr") {
+    const expr = stmt.data.expr || {};
+    if (expr.type === "call") {
+      return { stmt: stmt.kind, target: expr.target, args: (expr.args || []).map((a) => previewExpr(a, env)) };
+    }
+    return { stmt: stmt.kind, expr: previewExpr(expr, env) };
+  }
+  if (stmt.kind === "spawn") {
+    return { stmt: "spawn", agent: stmt.data.agent, args: (stmt.data.args || []).map((a) => previewExpr(a, env)) };
+  }
+  return { stmt: stmt.kind };
+}
+
 function execAgent(ag, byName, fnName, inputs, approvalState, trace, events, budgetState) {
   const fn = ag.functions.find((f) => f.name === fnName);
   if (!fn) throw new Error(`Function '${fnName}' not found in agent '${ag.name}'`);
   const env = { ...inputs };
   let returnVal = null;
 
-  for (const stmt of fn.body) {
+  for (let idx = 0; idx < fn.body.length; idx += 1) {
+    const stmt = fn.body[idx];
     if (stmt.kind === "let") {
       env[stmt.data.name] = evalExpr(stmt.data.expr, env, trace, budgetState);
     } else if (stmt.kind === "require_human") {
@@ -756,20 +826,23 @@ function execAgent(ag, byName, fnName, inputs, approvalState, trace, events, bud
             if (e.type === "var") ctx[e.name] = evalExpr(e, env, trace, budgetState);
           }
         }
-        const approvalId = `${ag.name}:${stmt.line}:${JSON.stringify(ctx)}`;
+        const nextStmt = idx + 1 < fn.body.length ? fn.body[idx + 1] : null;
+        const operation = previewNextOperation(nextStmt, env);
+        const approvalId = `${ag.name}:${stmt.line}:${JSON.stringify(ctx)}:${JSON.stringify(operation)}`;
         let approved = false;
         if (approvalState.approvedIds.has(approvalId)) {
+          approvalState.approvedIds.delete(approvalId);
           approved = true;
         } else if (approvalState.singleApproveRemaining > 0) {
           approvalState.singleApproveRemaining -= 1;
           approved = true;
         }
         if (!approved) {
-          const req = { approval_id: approvalId, agent: ag.name, prompt: stmt.data.message, context: ctx };
+          const req = { approval_id: approvalId, agent: ag.name, prompt: stmt.data.message, context: ctx, operation };
           trace.push({ op: "require_human", status: "PAUSED", ...req });
           return { status: "AWAITING_HUMAN", agent: ag.name, prompt: stmt.data.message, approval_request: req, trace, events };
         }
-        trace.push({ op: "require_human", status: "APPROVED", approval_id: approvalId, agent: ag.name, context: ctx });
+        trace.push({ op: "require_human", status: "APPROVED", approval_id: approvalId, agent: ag.name, context: ctx, operation });
       } else {
         trace.push({ op: "require_human", agent: ag.name, message: stmt.data.message, status: "SKIPPED_CONDITION_FALSE" });
       }
@@ -781,7 +854,8 @@ function execAgent(ag, byName, fnName, inputs, approvalState, trace, events, bud
       if (child.functions.length && child.functions[0].params.length && childArgs.length) {
         childInputs[child.functions[0].params[0][0]] = childArgs[0];
       }
-      const subRes = execAgent(child, byName, "process", childInputs, approvalState, trace, events, budgetState);
+      const childApprovalState = { approvedIds: approvalState.approvedIds, singleApproveRemaining: 0 };
+      const subRes = execAgent(child, byName, "process", childInputs, childApprovalState, trace, events, budgetState);
       if (subRes.status === "AWAITING_HUMAN") return subRes;
     } else if (stmt.kind === "emit") {
       const vals = (stmt.data.args || []).map((a) => evalExpr(a, env, trace, budgetState));

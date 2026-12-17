@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -121,7 +122,13 @@ def _eval_expr(
             root_resolved = sandbox_root.resolve()
             if not resolved.is_relative_to(root_resolved):
                 raise RuntimeError(f"Sandbox escape blocked: {resolved}")
-            content = resolved.read_text(encoding="utf-8") if resolved.exists() else ""
+            if not resolved.exists():
+                content = ""
+            else:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(resolved, flags)
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    content = fh.read()
             trace.append({"op": "call", "target": target, "args": args, "cost_usd": cost, "mode": "sandbox"})
             return content
 
@@ -174,6 +181,42 @@ def _collect_cond_context(
     return ctx
 
 
+def _preview_expr(expr: dict[str, Any], env: dict[str, Any]) -> Any:
+    t = expr.get("type")
+    if t in ("str", "num", "bool"):
+        return expr["value"]
+    if t == "var":
+        parts = expr["name"].split(".")
+        cur: Any = env.get(parts[0])
+        for p in parts[1:]:
+            cur = cur.get(p) if isinstance(cur, dict) else getattr(cur, p, None)
+        return cur
+    if t == "call":
+        return {"call": expr["target"], "args": [_preview_expr(a, env) for a in expr.get("args", [])]}
+    return None
+
+
+def _preview_next_operation(stmt: Any, env: dict[str, Any]) -> dict[str, Any] | None:
+    if stmt is None:
+        return None
+    if stmt.kind in ("let", "return", "expr"):
+        expr = stmt.data.get("expr", {})
+        if expr.get("type") == "call":
+            return {
+                "stmt": stmt.kind,
+                "target": expr["target"],
+                "args": [_preview_expr(a, env) for a in expr.get("args", [])],
+            }
+        return {"stmt": stmt.kind, "expr": _preview_expr(expr, env)}
+    if stmt.kind == "spawn":
+        return {
+            "stmt": "spawn",
+            "agent": stmt.data["agent"],
+            "args": [_preview_expr(a, env) for a in stmt.data.get("args", [])],
+        }
+    return {"stmt": stmt.kind}
+
+
 def _exec_agent(
     ag: AgentDecl,
     by_name: dict[str, AgentDecl],
@@ -192,17 +235,25 @@ def _exec_agent(
     env: dict[str, Any] = dict(inputs)
     return_val: Any = None
 
-    for stmt in fn.body:
+    for idx, stmt in enumerate(fn.body):
         if stmt.kind == "let":
             env[stmt.data["name"]] = _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root)
         elif stmt.kind == "require_human":
             if _eval_cond(stmt.data["cond"], env, trace, budget_state, sandbox_root):
                 ctx = _collect_cond_context(stmt.data["cond"], env, trace, budget_state, sandbox_root)
-                payload = {"agent": ag.name, "message": stmt.data["message"], "context": ctx}
+                next_stmt = fn.body[idx + 1] if idx + 1 < len(fn.body) else None
+                operation = _preview_next_operation(next_stmt, env)
+                payload = {
+                    "agent": ag.name,
+                    "message": stmt.data["message"],
+                    "context": ctx,
+                    "operation": operation,
+                }
                 approval_id = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:12]
 
                 approved = False
                 if approval_id in approval_state["approved_ids"]:
+                    approval_state["approved_ids"].discard(approval_id)
                     approved = True
                 elif approval_state["single_approve_remaining"] > 0:
                     approval_state["single_approve_remaining"] -= 1
@@ -214,6 +265,7 @@ def _exec_agent(
                         "agent": ag.name,
                         "prompt": stmt.data["message"],
                         "context": ctx,
+                        "operation": operation,
                     }
                     trace.append({"op": "require_human", "status": "PAUSED", **req})
                     return {
@@ -224,7 +276,16 @@ def _exec_agent(
                         "trace": trace,
                         "events": events,
                     }
-                trace.append({"op": "require_human", "status": "APPROVED", "approval_id": approval_id, "agent": ag.name, "context": ctx})
+                trace.append(
+                    {
+                        "op": "require_human",
+                        "status": "APPROVED",
+                        "approval_id": approval_id,
+                        "agent": ag.name,
+                        "context": ctx,
+                        "operation": operation,
+                    }
+                )
             else:
                 trace.append({"op": "require_human", "agent": ag.name, "message": stmt.data["message"], "status": "SKIPPED_CONDITION_FALSE"})
         elif stmt.kind == "spawn":
@@ -235,8 +296,13 @@ def _exec_agent(
             child_inputs = dict(inputs)
             if child.functions and child.functions[0].params and child_args:
                 child_inputs[child.functions[0].params[0][0]] = child_args[0]
+            # Child agents never inherit the parent's --approve flag; they require their own explicit approval_id.
+            child_approval_state = {
+                "approved_ids": approval_state["approved_ids"],
+                "single_approve_remaining": 0,
+            }
             sub_res = _exec_agent(
-                child, by_name, "process", child_inputs, approval_state, trace, events, budget_state, sandbox_root
+                child, by_name, "process", child_inputs, child_approval_state, trace, events, budget_state, sandbox_root
             )
             if sub_res["status"] == "AWAITING_HUMAN":
                 return sub_res

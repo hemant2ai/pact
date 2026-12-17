@@ -248,7 +248,7 @@ function verifyAndRun() {
       return;
     }
     setStage("st-run", "pass");
-    badge.textContent = "VERIFIED & SIMULATED";
+    badge.textContent = "STATICALLY VERIFIED · SIMULATED";
     badge.style.background = "var(--ok)";
     badge.style.color = "#08101e";
     modePill.textContent = `mode: ${res.mode} | calls: ${res.shared_calls_used} | est. cost: $${res.estimated_cost_usd}`;
