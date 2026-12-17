@@ -2,7 +2,7 @@
 // Tested against tests/shared_fixtures.json for exact parity with the Python implementation.
 
 const KEYWORDS = new Set([
-  "agent", "cap", "budget", "fn", "let", "require_human",
+  "agent", "cap", "budget", "fn", "let", "if", "else", "repeat", "require_human",
   "emit", "when", "return", "spawn", "true", "false"
 ]);
 
@@ -108,7 +108,14 @@ export function tokenize(source) {
     if (ch >= "0" && ch <= "9") {
       const startCol = col;
       let j = i;
-      while (j < n && ((source[j] >= "0" && source[j] <= "9") || source[j] === ".")) j += 1;
+      let dots = 0;
+      while (j < n && ((source[j] >= "0" && source[j] <= "9") || source[j] === ".")) {
+        if (source[j] === ".") {
+          dots += 1;
+          if (dots > 1) throw new LexError(`Malformed number literal at line ${line}:${startCol}`);
+        }
+        j += 1;
+      }
       tokens.push({ kind: "NUMBER", value: source.slice(i, j), line, col: startCol });
       col += j - i;
       i = j;
@@ -306,6 +313,24 @@ class Parser {
     }
     throw new ParseError(`Unexpected expression token '${tok.value}' at line ${tok.line}:${tok.col}`);
   }
+  parseCond() {
+    const left = this.parseExpr();
+    const opTok = this.advance();
+    if (![">", "<", ">=", "<=", "==", "!="].includes(opTok.kind)) {
+      throw new ParseError(`Invalid comparison operator '${opTok.value}' in condition at line ${opTok.line}:${opTok.col}`);
+    }
+    const right = this.parseExpr();
+    return { left, op: opTok.kind, right };
+  }
+  parseBlock() {
+    this.expect("{");
+    const body = [];
+    while (this.peek().kind !== "}" && this.peek().kind !== "EOF") {
+      body.push(this.parseStmt());
+    }
+    this.expect("}");
+    return body;
+  }
   parseStmt() {
     const tok = this.peek();
     if (tok.kind === "let") {
@@ -315,6 +340,27 @@ class Parser {
       const expr = this.parseExpr();
       return { kind: "let", data: { name, expr }, line: tok.line };
     }
+    if (tok.kind === "if") {
+      this.advance();
+      const cond = this.parseCond();
+      const thenBody = this.parseBlock();
+      let elseBody = [];
+      if (this.peek().kind === "else") {
+        this.advance();
+        elseBody = this.parseBlock();
+      }
+      return { kind: "if", data: { cond, then: thenBody, else: elseBody }, line: tok.line };
+    }
+    if (tok.kind === "repeat") {
+      this.advance();
+      const countTok = this.expect("NUMBER");
+      const count = Number(countTok.value);
+      if (countTok.value.includes(".") || !Number.isInteger(count) || count <= 0) {
+        throw new ParseError(`repeat count must be a positive integer, got '${countTok.value}' at line ${tok.line}`);
+      }
+      const body = this.parseBlock();
+      return { kind: "repeat", data: { count, body }, line: tok.line };
+    }
     if (tok.kind === "require_human") {
       this.advance();
       this.expect("(");
@@ -323,13 +369,7 @@ class Parser {
       let cond = null;
       if (this.peek().kind === "when") {
         this.advance();
-        const left = this.parseExpr();
-        const opTok = this.advance();
-        if (![">", "<", ">=", "<=", "==", "!="].includes(opTok.kind)) {
-          throw new ParseError(`Invalid comparison operator '${opTok.value}' in 'when' clause at line ${opTok.line}:${opTok.col}`);
-        }
-        const right = this.parseExpr();
-        cond = { left, op: opTok.kind, right };
+        cond = this.parseCond();
       }
       return { kind: "require_human", data: { message, cond }, line: tok.line };
     }
@@ -462,9 +502,22 @@ function exprIsTainted(expr, taintedVars) {
   return false;
 }
 
-function staticFnCalls(fn, byName, visiting) {
+function staticBlockCalls(stmts, byName, visiting) {
   let total = 0;
-  for (const stmt of fn.body) {
+  for (const stmt of stmts) {
+    if (stmt.kind === "if") {
+      const [c1, cyc1] = staticBlockCalls(stmt.data.then, byName, visiting);
+      const [c2, cyc2] = staticBlockCalls(stmt.data.else, byName, visiting);
+      total += Math.max(c1, c2);
+      if (cyc1 || cyc2) return [total, true];
+      continue;
+    }
+    if (stmt.kind === "repeat") {
+      const [bodyCalls, cyc] = staticBlockCalls(stmt.data.body, byName, visiting);
+      total += Number(stmt.data.count) * bodyCalls;
+      if (cyc) return [total, true];
+      continue;
+    }
     for (const [target] of stmtCalls(stmt)) {
       if (SIDE_EFFECT_PREFIXES.some((p) => target.startsWith(p))) total += 1;
     }
@@ -487,6 +540,10 @@ function staticFnCalls(fn, byName, visiting) {
   return [total, false];
 }
 
+function staticFnCalls(fn, byName, visiting) {
+  return staticBlockCalls(fn.body, byName, visiting);
+}
+
 function allowedContractsForSink(target) {
   for (const [prefix, allowed] of Object.entries(SINK_ALLOWED_CONTRACTS)) {
     if (target.startsWith(prefix)) return allowed;
@@ -502,6 +559,205 @@ function exprContract(expr, validatedContracts) {
     if (args.length === 2 && args[1].type === "str") return String(args[1].value);
   }
   return null;
+}
+
+function inferExprType(expr, varTypes) {
+  if (!expr) return "Any";
+  if (expr.type === "str") return "Str";
+  if (expr.type === "num") return Number.isInteger(expr.value) ? "Int" : "Float";
+  if (expr.type === "bool") return "Bool";
+  if (expr.type === "var") {
+    if (expr.name.includes(".")) return "Any";
+    const base = varTypes.get(expr.name) || "Any";
+    if (base.toLowerCase() === "tainted" || base.toLowerCase() === "untrusted") return "Any";
+    return base;
+  }
+  if (expr.type === "call") {
+    if (expr.target === "validate") {
+      const args = expr.args || [];
+      if (args.length === 2 && args[1].type === "str") {
+        const c = args[1].value;
+        if (c === "int") return "Int";
+        if (c === "amount") return "Float";
+        if (c === "identifier" || c === "url") return "Str";
+        if (c === "json") return "Json";
+      }
+    }
+    if (expr.target === "fs.read") return "Str";
+    return "Result";
+  }
+  return "Any";
+}
+
+function typeCompatible(expected, actual) {
+  if (expected === "Any" || expected === "Result" || expected === "Void" || actual === "Any") return true;
+  if (expected === "Float" && (actual === "Int" || actual === "Float")) return true;
+  if (expected === "Json" && (actual === "Json" || actual === "Str" || actual === "Result")) return true;
+  return expected === actual;
+}
+
+function verifyBlock(stmts, ag, fn, byName, declaredCaps, taintedVars, validatedContracts, varTypes, diags) {
+  let callCount = 0;
+  for (const stmt of stmts) {
+    if (stmt.kind === "if") {
+      const t1 = new Set(taintedVars);
+      const callsThen = verifyBlock(stmt.data.then, ag, fn, byName, declaredCaps, t1, new Map(validatedContracts), new Map(varTypes), diags);
+      const t2 = new Set(taintedVars);
+      const callsElse = verifyBlock(stmt.data.else, ag, fn, byName, declaredCaps, t2, new Map(validatedContracts), new Map(varTypes), diags);
+      callCount += Math.max(callsThen, callsElse);
+      taintedVars.clear();
+      for (const v of t1) taintedVars.add(v);
+      for (const v of t2) taintedVars.add(v);
+      continue;
+    }
+    if (stmt.kind === "repeat") {
+      const bodyCalls = verifyBlock(stmt.data.body, ag, fn, byName, declaredCaps, taintedVars, validatedContracts, varTypes, diags);
+      callCount += Number(stmt.data.count) * bodyCalls;
+      continue;
+    }
+    if (stmt.kind === "require_human" && stmt.data.cond) {
+      const gated = new Set([...exprVars(stmt.data.cond.left), ...exprVars(stmt.data.cond.right)]);
+      for (const g of gated) taintedVars.delete(g);
+    }
+    if (stmt.kind === "let") {
+      const { expr, name: varName } = stmt.data;
+      varTypes.set(varName, inferExprType(expr, varTypes));
+      if (exprIsTainted(expr, taintedVars)) {
+        taintedVars.add(varName);
+        validatedContracts.delete(varName);
+      } else {
+        taintedVars.delete(varName);
+        const c = exprContract(expr, validatedContracts);
+        if (c) validatedContracts.set(varName, c);
+        else validatedContracts.delete(varName);
+      }
+    }
+    if (stmt.kind === "return") {
+      const actualT = inferExprType(stmt.data.expr, varTypes);
+      if (!typeCompatible(fn.return_type, actualT)) {
+        diags.push({
+          code: "E008",
+          message: `Type mismatch in '${ag.name}.${fn.name}': expected return type '${fn.return_type}', got '${actualT}'.`,
+          line: stmt.line,
+        });
+      }
+    }
+    if (stmt.kind === "spawn") {
+      const childName = stmt.data.agent;
+      const child = byName.get(childName);
+      if (!child) {
+        diags.push({ code: "E006", message: `Unknown spawned agent '${childName}'.`, line: stmt.line });
+      } else {
+        if (childName === ag.name) {
+          diags.push({ code: "E006", message: `Cyclic self-spawn in agent '${ag.name}' is disallowed.`, line: stmt.line });
+        } else {
+          const childFn = child.functions.find((f) => f.name === "process");
+          if (childFn) {
+            const [subCalls, cyc] = staticFnCalls(childFn, byName, new Set([ag.name, childName]));
+            if (cyc) {
+              diags.push({ code: "E006", message: `Cyclic spawn chain involving '${childName}' is disallowed.`, line: stmt.line });
+            }
+            callCount += subCalls;
+          }
+        }
+        if (ag.budget && child.budget) {
+          if (ag.budget.max_calls !== null && child.budget.max_calls !== null && child.budget.max_calls > ag.budget.max_calls) {
+            diags.push({
+              code: "E006",
+              message: `Spawned agent '${childName}' budget (calls <= ${child.budget.max_calls}) exceeds parent '${ag.name}' budget (calls <= ${ag.budget.max_calls}).`,
+              line: stmt.line,
+            });
+          }
+          if (ag.budget.max_cost_usd !== null && child.budget.max_cost_usd !== null && child.budget.max_cost_usd > ag.budget.max_cost_usd) {
+            diags.push({
+              code: "E006",
+              message: `Spawned agent '${childName}' budget (cost_usd <= ${child.budget.max_cost_usd}) exceeds parent '${ag.name}' budget (cost_usd <= ${ag.budget.max_cost_usd}).`,
+              line: stmt.line,
+            });
+          }
+        }
+        const childFn = child.functions.find((f) => f.name === "process");
+        const childParams = childFn ? childFn.params : [];
+        (stmt.data.args || []).forEach((sarg, idx) => {
+          const paramTainted = idx < childParams.length && ["tainted", "untrusted"].includes(childParams[idx][1].toLowerCase());
+          if (exprIsTainted(sarg, taintedVars) && !paramTainted) {
+            const bad = [...exprVars(sarg)].filter((v) => taintedVars.has(v)).sort();
+            diags.push({
+              code: "E005",
+              message: `Tainted data (${(bad.length ? bad : ["untrusted_expr"]).join(", ")}) passed to spawn '${childName}' without validate() or Tainted parameter.`,
+              line: stmt.line,
+            });
+          }
+        });
+      }
+    }
+    for (const [target, args, line] of stmtCalls(stmt)) {
+      if (target === "sanitize") {
+        diags.push({
+          code: "E007",
+          message: 'Generic sanitize() is disallowed; use sink-typed validate(expr, "identifier"|"int"|"amount"|"json"|"url").',
+          line: line || stmt.line,
+        });
+      } else if (target === "validate") {
+        if (args.length !== 2 || args[1].type !== "str" || !VALIDATOR_CONTRACTS.has(args[1].value)) {
+          diags.push({
+            code: "E007",
+            message: `validate(expr, contract) requires a literal contract in ${JSON.stringify([...VALIDATOR_CONTRACTS].sort())}.`,
+            line: line || stmt.line,
+          });
+        }
+      }
+      if (SENSITIVE_SINKS.some((s) => target.startsWith(s))) {
+        const allowedContracts = allowedContractsForSink(target);
+        for (const a of args) {
+          if (exprIsTainted(a, taintedVars)) {
+            const bad = [...exprVars(a)].filter((v) => taintedVars.has(v)).sort();
+            diags.push({
+              code: "E005",
+              message: `Tainted data (${(bad.length ? bad : ["untrusted_expr"]).join(", ")}) flows into sensitive sink '${target}' without validate() or require_human().`,
+              line: line || stmt.line,
+            });
+          } else {
+            const usedContract = exprContract(a, validatedContracts);
+            if (usedContract && allowedContracts && !allowedContracts.has(usedContract)) {
+              diags.push({
+                code: "E007",
+                message: `Validator contract '${usedContract}' is incompatible with sink '${target}' (allowed: ${JSON.stringify([...allowedContracts].sort())}).`,
+                line: line || stmt.line,
+              });
+            }
+          }
+        }
+      }
+      if (SIDE_EFFECT_PREFIXES.some((p) => target.startsWith(p))) {
+        callCount += 1;
+        if (!declaredCaps.has(target)) {
+          diags.push({
+            code: "E002",
+            message: `Undeclared capability '${target}' in '${ag.name}.${fn.name}'. Add \`cap ${target}("...")\`.`,
+            line: line || stmt.line,
+          });
+        } else if (!args.length || args[0].type !== "str") {
+          diags.push({
+            code: "E003",
+            message: `Non-literal scope argument for '${target}' cannot be statically verified (pass a literal string path/scope).`,
+            line: line || stmt.line,
+          });
+        } else {
+          const argVal = String(args[0].value);
+          const scopes = declaredCaps.get(target);
+          if (!scopes.some((sc) => scopeAllows(sc, argVal))) {
+            diags.push({
+              code: "E003",
+              message: `Scope violation for '${target}': '${argVal}' (canonical: '${canonicalizeScopeArg(argVal)}') is outside ${JSON.stringify(scopes)}.`,
+              line: line || stmt.line,
+            });
+          }
+        }
+      }
+    }
+  }
+  return callCount;
 }
 
 export function verifyAgents(agents) {
@@ -530,150 +786,12 @@ export function verifyAgents(agents) {
     }
 
     for (const fn of ag.functions) {
-      let callCount = 0;
       const taintedVars = new Set(
         fn.params.filter(([, pType]) => ["tainted", "untrusted"].includes(pType.toLowerCase())).map(([pName]) => pName)
       );
       const validatedContracts = new Map();
-
-      for (const stmt of fn.body) {
-        if (stmt.kind === "require_human" && stmt.data.cond) {
-          const gated = new Set([...exprVars(stmt.data.cond.left), ...exprVars(stmt.data.cond.right)]);
-          for (const g of gated) taintedVars.delete(g);
-        }
-
-        if (stmt.kind === "let") {
-          const { expr, name: varName } = stmt.data;
-          if (exprIsTainted(expr, taintedVars)) {
-            taintedVars.add(varName);
-            validatedContracts.delete(varName);
-          } else {
-            taintedVars.delete(varName);
-            const c = exprContract(expr, validatedContracts);
-            if (c) validatedContracts.set(varName, c);
-            else validatedContracts.delete(varName);
-          }
-        }
-
-        if (stmt.kind === "spawn") {
-          const childName = stmt.data.agent;
-          const child = byName.get(childName);
-          if (!child) {
-            diags.push({ code: "E006", message: `Unknown spawned agent '${childName}'.`, line: stmt.line });
-          } else {
-            if (childName === ag.name) {
-              diags.push({ code: "E006", message: `Cyclic self-spawn in agent '${ag.name}' is disallowed.`, line: stmt.line });
-            } else {
-              const childFn = child.functions.find((f) => f.name === "process");
-              if (childFn) {
-                const [subCalls, cyc] = staticFnCalls(childFn, byName, new Set([ag.name, childName]));
-                if (cyc) {
-                  diags.push({ code: "E006", message: `Cyclic spawn chain involving '${childName}' is disallowed.`, line: stmt.line });
-                }
-                callCount += subCalls;
-              }
-            }
-            if (ag.budget && child.budget) {
-              if (ag.budget.max_calls !== null && child.budget.max_calls !== null && child.budget.max_calls > ag.budget.max_calls) {
-                diags.push({
-                  code: "E006",
-                  message: `Spawned agent '${childName}' budget (calls <= ${child.budget.max_calls}) exceeds parent '${ag.name}' budget (calls <= ${ag.budget.max_calls}).`,
-                  line: stmt.line,
-                });
-              }
-              if (ag.budget.max_cost_usd !== null && child.budget.max_cost_usd !== null && child.budget.max_cost_usd > ag.budget.max_cost_usd) {
-                diags.push({
-                  code: "E006",
-                  message: `Spawned agent '${childName}' budget (cost_usd <= ${child.budget.max_cost_usd}) exceeds parent '${ag.name}' budget (cost_usd <= ${ag.budget.max_cost_usd}).`,
-                  line: stmt.line,
-                });
-              }
-            }
-            const childFn = child.functions.find((f) => f.name === "process");
-            const childParams = childFn ? childFn.params : [];
-            (stmt.data.args || []).forEach((sarg, idx) => {
-              const paramTainted = idx < childParams.length && ["tainted", "untrusted"].includes(childParams[idx][1].toLowerCase());
-              if (exprIsTainted(sarg, taintedVars) && !paramTainted) {
-                const bad = [...exprVars(sarg)].filter((v) => taintedVars.has(v)).sort();
-                diags.push({
-                  code: "E005",
-                  message: `Tainted data (${(bad.length ? bad : ["untrusted_expr"]).join(", ")}) passed to spawn '${childName}' without validate() or Tainted parameter.`,
-                  line: stmt.line,
-                });
-              }
-            });
-          }
-        }
-
-        for (const [target, args, line] of stmtCalls(stmt)) {
-          if (target === "sanitize") {
-            diags.push({
-              code: "E007",
-              message: 'Generic sanitize() is disallowed; use sink-typed validate(expr, "identifier"|"int"|"amount"|"json"|"url").',
-              line: line || stmt.line,
-            });
-          } else if (target === "validate") {
-            if (args.length !== 2 || args[1].type !== "str" || !VALIDATOR_CONTRACTS.has(args[1].value)) {
-              diags.push({
-                code: "E007",
-                message: `validate(expr, contract) requires a literal contract in ${JSON.stringify([...VALIDATOR_CONTRACTS].sort())}.`,
-                line: line || stmt.line,
-              });
-            }
-          }
-
-          if (SENSITIVE_SINKS.some((s) => target.startsWith(s))) {
-            const allowedContracts = allowedContractsForSink(target);
-            for (const a of args) {
-              if (exprIsTainted(a, taintedVars)) {
-                const bad = [...exprVars(a)].filter((v) => taintedVars.has(v)).sort();
-                diags.push({
-                  code: "E005",
-                  message: `Tainted data (${(bad.length ? bad : ["untrusted_expr"]).join(", ")}) flows into sensitive sink '${target}' without validate() or require_human().`,
-                  line: line || stmt.line,
-                });
-              } else {
-                const usedContract = exprContract(a, validatedContracts);
-                if (usedContract && allowedContracts && !allowedContracts.has(usedContract)) {
-                  diags.push({
-                    code: "E007",
-                    message: `Validator contract '${usedContract}' is incompatible with sink '${target}' (allowed: ${JSON.stringify([...allowedContracts].sort())}).`,
-                    line: line || stmt.line,
-                  });
-                }
-              }
-            }
-          }
-
-          if (SIDE_EFFECT_PREFIXES.some((p) => target.startsWith(p))) {
-            callCount += 1;
-            if (!declaredCaps.has(target)) {
-              diags.push({
-                code: "E002",
-                message: `Undeclared capability '${target}' in '${ag.name}.${fn.name}'. Add \`cap ${target}("...")\`.`,
-                line: line || stmt.line,
-              });
-            } else if (!args.length || args[0].type !== "str") {
-              diags.push({
-                code: "E003",
-                message: `Non-literal scope argument for '${target}' cannot be statically verified (pass a literal string path/scope).`,
-                line: line || stmt.line,
-              });
-            } else {
-              const argVal = String(args[0].value);
-              const scopes = declaredCaps.get(target);
-              if (!scopes.some((sc) => scopeAllows(sc, argVal))) {
-                diags.push({
-                  code: "E003",
-                  message: `Scope violation for '${target}': '${argVal}' (canonical: '${canonicalizeScopeArg(argVal)}') is outside ${JSON.stringify(scopes)}.`,
-                  line: line || stmt.line,
-                });
-              }
-            }
-          }
-        }
-      }
-
+      const varTypes = new Map(fn.params);
+      const callCount = verifyBlock(fn.body, ag, fn, byName, declaredCaps, taintedVars, validatedContracts, varTypes, diags);
       if (ag.budget && ag.budget.max_calls !== null && callCount > ag.budget.max_calls) {
         diags.push({
           code: "E004",
@@ -807,16 +925,21 @@ function previewNextOperation(stmt, env) {
   return { stmt: stmt.kind };
 }
 
-function execAgent(ag, byName, fnName, inputs, approvalState, trace, events, budgetState) {
-  const fn = ag.functions.find((f) => f.name === fnName);
-  if (!fn) throw new Error(`Function '${fnName}' not found in agent '${ag.name}'`);
-  const env = { ...inputs };
+function execBlock(stmts, ag, byName, env, inputs, approvalState, trace, events, budgetState) {
   let returnVal = null;
-
-  for (let idx = 0; idx < fn.body.length; idx += 1) {
-    const stmt = fn.body[idx];
+  for (let idx = 0; idx < stmts.length; idx += 1) {
+    const stmt = stmts[idx];
     if (stmt.kind === "let") {
       env[stmt.data.name] = evalExpr(stmt.data.expr, env, trace, budgetState);
+    } else if (stmt.kind === "if") {
+      const branch = evalCond(stmt.data.cond, env, trace, budgetState) ? stmt.data.then : stmt.data.else;
+      const sub = execBlock(branch, ag, byName, env, inputs, approvalState, trace, events, budgetState);
+      if (sub.status === "AWAITING_HUMAN" || sub.returned) return sub;
+    } else if (stmt.kind === "repeat") {
+      for (let r = 0; r < Number(stmt.data.count); r += 1) {
+        const sub = execBlock(stmt.data.body, ag, byName, env, inputs, approvalState, trace, events, budgetState);
+        if (sub.status === "AWAITING_HUMAN" || sub.returned) return sub;
+      }
     } else if (stmt.kind === "require_human") {
       if (evalCond(stmt.data.cond, env, trace, budgetState)) {
         const ctx = {};
@@ -826,7 +949,7 @@ function execAgent(ag, byName, fnName, inputs, approvalState, trace, events, bud
             if (e.type === "var") ctx[e.name] = evalExpr(e, env, trace, budgetState);
           }
         }
-        const nextStmt = idx + 1 < fn.body.length ? fn.body[idx + 1] : null;
+        const nextStmt = idx + 1 < stmts.length ? stmts[idx + 1] : null;
         const operation = previewNextOperation(nextStmt, env);
         const approvalId = `${ag.name}:${stmt.line}:${JSON.stringify(ctx)}:${JSON.stringify(operation)}`;
         let approved = false;
@@ -864,12 +987,19 @@ function execAgent(ag, byName, fnName, inputs, approvalState, trace, events, bud
       trace.push({ op: "emit", ...ev });
     } else if (stmt.kind === "return") {
       returnVal = evalExpr(stmt.data.expr, env, trace, budgetState);
-      break;
+      return { status: "COMPLETED", result: returnVal, returned: true };
     } else if (stmt.kind === "expr") {
       evalExpr(stmt.data.expr, env, trace, budgetState);
     }
   }
-  return { status: "COMPLETED", result: returnVal };
+  return { status: "COMPLETED", result: returnVal, returned: false };
+}
+
+function execAgent(ag, byName, fnName, inputs, approvalState, trace, events, budgetState) {
+  const fn = ag.functions.find((f) => f.name === fnName);
+  if (!fn) throw new Error(`Function '${fnName}' not found in agent '${ag.name}'`);
+  const env = { ...inputs };
+  return execBlock(fn.body, ag, byName, env, inputs, approvalState, trace, events, budgetState);
 }
 
 export function runSource(source, { fnName = "process", inputs = {}, humanApproved = false, approvedIds = [] } = {}) {

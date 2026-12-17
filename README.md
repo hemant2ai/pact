@@ -20,9 +20,11 @@
 
 ## Honest Scope & Limitations
 
-- **Simulator vs. Sandbox:** Browser playground and default CLI runs execute in **`simulator` mode** (`sim:...` placeholders). Real local file reads are available only via CLI `--sandbox-root <dir>` (`mode: "sandbox_fs_read+simulator"`), which resolves paths and symlinks inside the sandbox root.
+- **Control Flow & Static Type Checking (`E008`):** Supports `if <cond> { ... } else { ... }` branching, statically bounded `repeat <N> { ... }` loops (so static call budgets remain decidable), and return type checking for `Str`, `Int`, `Float`, `Bool`, `Json`, `Result`, and `Tainted`.
+- **Opt-In Sandboxed Adapters:** Default runs execute in **`simulator` mode** (`sim:...` placeholders). Real local file reads are available via `--sandbox-root <dir>`, and allowlisted subprocess execution (`shell=False`) via `--allow-real-shell`.
+- **Installable CLI (`pyproject.toml`):** Run `pip install -e .` to use the `pact check` / `pact run` commands directly.
 - **Estimated Costs:** `estimated_cost_usd` uses fixed per-tool prototype weights, **not** provider-reported API billing.
-- **Small Language Subset & Decorative Types:** No general loops or arbitrary `if/else` branching yet. Only `Tainted`/`Untrusted` parameter annotations are enforced by the checker; `Json`, `Result`, and other type names are currently decorative.
+- **Remaining Scope Limits:** No unbounded `while` loops (by design, to keep static call budgets decidable) and no OS/container isolation or real `net.*`/`pay.*`/`db.*` adapters yet. `Json` structural schemas are not deeply validated at compile time.
 - **Name Disambiguation:** This repo is **not** Kadena's smart-contract language (`Pact`), ACM's `Pact` (Programmatic Agent Control Types), Gabriel Lars Sabadin's `PACT` toolkit, or `pact-lang`.
 - **Related Work:** Unlike **CaMeL** (capability-based LLM execution in Python) or **Corvid** (compile-time model call budgets) and **ACM Pact** (typed imperative DSL for LLM/human/tool interaction), `pact` is a minimal zero-dependency static verifier + deterministic simulator designed to test canonicalized scopes, sink-typed `validate()` contracts, and operation-bound `approval_id` gates with 1:1 Python/JS parity.
 

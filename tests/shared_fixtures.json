@@ -96,5 +96,27 @@
     "name": "cyclic_spawn_disallowed",
     "source": "agent A {\n  budget calls <= 2\n  fn process(x: Json) -> Result {\n    spawn B(x)\n    return x\n  }\n}\nagent B {\n  budget calls <= 2\n  fn process(y: Json) -> Result {\n    spawn A(y)\n    return y\n  }\n}",
     "expect_diag_codes": ["E006", "E006"]
+  },
+  {
+    "name": "if_else_branch_execution",
+    "source": "agent Brancher {\n  cap pay.transfer(\"vendor-allowlist\")\n  budget calls <= 1, cost_usd <= 0.20\n  fn process(doc: Json) -> Result {\n    if doc.amount > 100 {\n      return pay.transfer(\"vendor-allowlist\", doc.amount)\n    } else {\n      return \"skipped\"\n    }\n  }\n}",
+    "inputs": { "doc": { "amount": 50 } },
+    "expect_diag_codes": [],
+    "expect_status": "COMPLETED"
+  },
+  {
+    "name": "repeat_loop_budget_overflow",
+    "source": "agent Looper {\n  cap db.write(\"ledger\")\n  budget calls <= 2\n  fn process(x: Json) -> Result {\n    repeat 3 {\n      let r = db.write(\"ledger\", \"item\")\n    }\n    return \"done\"\n  }\n}",
+    "expect_diag_codes": ["E004"]
+  },
+  {
+    "name": "static_type_mismatch_return",
+    "source": "agent BadType {\n  budget calls <= 1\n  fn process(x: Json) -> Int {\n    return \"not_an_int\"\n  }\n}",
+    "expect_diag_codes": ["E008"]
+  },
+  {
+    "name": "malformed_number_literal",
+    "source": "agent BadNum {\n  budget calls <= 1\n  fn process(x: Json) -> Int {\n    let v = 1.2.3\n    return 1\n  }\n}",
+    "expect_parse_error": true
   }
 ]

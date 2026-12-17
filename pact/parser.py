@@ -197,6 +197,24 @@ class Parser:
             return {"type": "var", "name": name}
         raise ParseError(f"Unexpected expression token '{tok.value}' at line {tok.line}:{tok.col}")
 
+    def parse_cond(self) -> dict[str, Any]:
+        left = self.parse_expr()
+        op_tok = self.advance()
+        if op_tok.kind not in (">", "<", ">=", "<=", "==", "!="):
+            raise ParseError(
+                f"Invalid comparison operator '{op_tok.value}' in condition at line {op_tok.line}:{op_tok.col}"
+            )
+        right = self.parse_expr()
+        return {"left": left, "op": op_tok.kind, "right": right}
+
+    def parse_block(self) -> list[Stmt]:
+        self.expect("{")
+        body: list[Stmt] = []
+        while self.peek().kind not in ("}", "EOF"):
+            body.append(self.parse_stmt())
+        self.expect("}")
+        return body
+
     def parse_stmt(self) -> Stmt:
         tok = self.peek()
         if tok.kind == "let":
@@ -205,6 +223,23 @@ class Parser:
             self.expect("=")
             expr = self.parse_expr()
             return Stmt("let", {"name": var_name, "expr": expr}, tok.line)
+        if tok.kind == "if":
+            self.advance()
+            cond = self.parse_cond()
+            then_body = self.parse_block()
+            else_body: list[Stmt] = []
+            if self.peek().kind == "else":
+                self.advance()
+                else_body = self.parse_block()
+            return Stmt("if", {"cond": cond, "then": then_body, "else": else_body}, tok.line)
+        if tok.kind == "repeat":
+            self.advance()
+            count_tok = self.expect("NUMBER")
+            if "." in count_tok.value or int(count_tok.value) <= 0:
+                raise ParseError(f"repeat count must be a positive integer, got '{count_tok.value}' at line {tok.line}")
+            count = int(count_tok.value)
+            body = self.parse_block()
+            return Stmt("repeat", {"count": count, "body": body}, tok.line)
         if tok.kind == "require_human":
             self.advance()
             self.expect("(")
@@ -213,14 +248,7 @@ class Parser:
             cond = None
             if self.peek().kind == "when":
                 self.advance()
-                left = self.parse_expr()
-                op_tok = self.advance()
-                if op_tok.kind not in (">", "<", ">=", "<=", "==", "!="):
-                    raise ParseError(
-                        f"Invalid comparison operator '{op_tok.value}' in 'when' clause at line {op_tok.line}:{op_tok.col}"
-                    )
-                right = self.parse_expr()
-                cond = {"left": left, "op": op_tok.kind, "right": right}
+                cond = self.parse_cond()
             return Stmt("require_human", {"message": msg, "cond": cond}, tok.line)
         if tok.kind == "emit":
             self.advance()

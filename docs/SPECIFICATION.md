@@ -24,6 +24,8 @@ fn_decl      := "fn" IDENT "(" param_list? ")" ("->" IDENT)? "{" stmt* "}"
 param_list   := param ("," param)*
 param        := IDENT ":" IDENT
 stmt         := "let" IDENT "=" expr
+              | "if" expr CMP_OP expr "{" stmt* "}" ("else" "{" stmt* "}")?
+              | "repeat" INT "{" stmt* "}"
               | "require_human" "(" STRING ")" ("when" expr CMP_OP expr)?
               | "emit" IDENT "(" arg_list? ")"
               | "spawn" IDENT "(" arg_list? ")"
@@ -51,6 +53,7 @@ Parser invariants:
 | `E005` | Untrusted data (`fs.read`, `net.get`, `net.fetch`, `web.fetch`, `mail.read`, or `Tainted`/`Untrusted` params) flows into a sensitive sink (`shell.`, `pay.`, `db.write`, `db.delete`, `net.post`) or a non-`Tainted` `spawn` parameter without `validate()` or scoped `require_human`. |
 | `E006` | `spawn` targets an unknown agent, or child `calls`/`cost_usd` budget exceeds parent budget. |
 | `E007` | Generic `sanitize()` is used (disallowed), `validate(expr, contract)` uses an invalid contract, or the contract is incompatible with the destination sink. |
+| `E008` | Static return type mismatch (`Str`, `Int`, `Float`, `Bool`, `Json`, `Result`). |
 
 ---
 

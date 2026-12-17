@@ -30,6 +30,7 @@ def main() -> None:
     p_run.add_argument("--approve", action="store_true", help="Approve a single require_human gate")
     p_run.add_argument("--approve-id", action="append", default=[], help="Scoped approval_id from AWAITING_HUMAN output")
     p_run.add_argument("--sandbox-root", type=Path, default=None, help="Optional local directory for real fs.read")
+    p_run.add_argument("--allow-real-shell", action="store_true", help="Allow declared cap shell.exec binaries via subprocess (shell=False)")
 
     args = parser.parse_args()
     source = args.file.read_text(encoding="utf-8")
@@ -50,6 +51,7 @@ def main() -> None:
                 human_approved=args.approve,
                 approved_ids=args.approve_id,
                 sandbox_root=args.sandbox_root,
+                allow_real_shell=args.allow_real_shell,
             )
             print(json.dumps(res, indent=2))
         except PactCompileError as exc:

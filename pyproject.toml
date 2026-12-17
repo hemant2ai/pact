@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pact-agent-lang"
+version = "0.3.0"
+description = "A capability-safe, budget-bounded research programming language for AI agents"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+pact = "scripts.pact_cli:main"
+
+[tool.setuptools]
+packages = ["pact", "scripts"]

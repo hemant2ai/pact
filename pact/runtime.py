@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +83,7 @@ def _eval_expr(
     trace: list[dict[str, Any]],
     budget_state: dict[str, Any],
     sandbox_root: Path | None,
+    allow_real_shell: bool = False,
 ) -> Any:
     t = expr["type"]
     if t in ("str", "num", "bool"):
@@ -95,7 +97,7 @@ def _eval_expr(
         return cur
     if t == "call":
         target = expr["target"]
-        args = [_eval_expr(a, env, trace, budget_state, sandbox_root) for a in expr["args"]]
+        args = [_eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell) for a in expr["args"]]
         if target == "validate":
             val = args[0] if args else ""
             contract = str(args[1]) if len(args) > 1 else ""
@@ -131,6 +133,30 @@ def _eval_expr(
                     content = fh.read()
             trace.append({"op": "call", "target": target, "args": args, "cost_usd": cost, "mode": "sandbox"})
             return content
+
+        if target == "shell.exec" and allow_real_shell and args:
+            cmd = [str(a) for a in args]
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                cwd=str(sandbox_root) if sandbox_root else None,
+            )
+            trace.append(
+                {
+                    "op": "call",
+                    "target": target,
+                    "args": args,
+                    "cost_usd": cost,
+                    "mode": "sandbox_shell",
+                    "returncode": proc.returncode,
+                }
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"shell.exec failed ({proc.returncode}): {proc.stderr.strip()}")
+            return proc.stdout.strip()
 
         trace.append({"op": "call", "target": target, "args": args, "cost_usd": cost, "mode": "simulator"})
         return f"sim:{target}({','.join(map(str, args))})"
@@ -217,31 +243,43 @@ def _preview_next_operation(stmt: Any, env: dict[str, Any]) -> dict[str, Any] | 
     return {"stmt": stmt.kind}
 
 
-def _exec_agent(
+def _exec_block(
+    stmts: list[Any],
     ag: AgentDecl,
     by_name: dict[str, AgentDecl],
-    fn_name: str,
+    env: dict[str, Any],
     inputs: dict[str, Any],
     approval_state: dict[str, Any],
     trace: list[dict[str, Any]],
     events: list[dict[str, Any]],
     budget_state: dict[str, Any],
     sandbox_root: Path | None,
+    allow_real_shell: bool,
 ) -> dict[str, Any]:
-    fn = next((f for f in ag.functions if f.name == fn_name), None)
-    if not fn:
-        raise RuntimeError(f"Function '{fn_name}' not found in agent '{ag.name}'")
-
-    env: dict[str, Any] = dict(inputs)
     return_val: Any = None
-
-    for idx, stmt in enumerate(fn.body):
+    for idx, stmt in enumerate(stmts):
         if stmt.kind == "let":
-            env[stmt.data["name"]] = _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root)
+            env[stmt.data["name"]] = _eval_expr(
+                stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell
+            )
+        elif stmt.kind == "if":
+            branch = stmt.data["then"] if _eval_cond(stmt.data["cond"], env, trace, budget_state, sandbox_root) else stmt.data["else"]
+            sub = _exec_block(
+                branch, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
+            )
+            if sub["status"] == "AWAITING_HUMAN" or sub.get("returned"):
+                return sub
+        elif stmt.kind == "repeat":
+            for _ in range(int(stmt.data["count"])):
+                sub = _exec_block(
+                    stmt.data["body"], ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
+                )
+                if sub["status"] == "AWAITING_HUMAN" or sub.get("returned"):
+                    return sub
         elif stmt.kind == "require_human":
             if _eval_cond(stmt.data["cond"], env, trace, budget_state, sandbox_root):
                 ctx = _collect_cond_context(stmt.data["cond"], env, trace, budget_state, sandbox_root)
-                next_stmt = fn.body[idx + 1] if idx + 1 < len(fn.body) else None
+                next_stmt = stmts[idx + 1] if idx + 1 < len(stmts) else None
                 operation = _preview_next_operation(next_stmt, env)
                 payload = {
                     "agent": ag.name,
@@ -291,7 +329,9 @@ def _exec_agent(
         elif stmt.kind == "spawn":
             child_name = stmt.data["agent"]
             child = by_name[child_name]
-            child_args = [_eval_expr(a, env, trace, budget_state, sandbox_root) for a in stmt.data.get("args", [])]
+            child_args = [
+                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell) for a in stmt.data.get("args", [])
+            ]
             trace.append({"op": "spawn", "parent": ag.name, "child": child_name, "args": child_args})
             child_inputs = dict(inputs)
             if child.functions and child.functions[0].params and child_args:
@@ -302,22 +342,46 @@ def _exec_agent(
                 "single_approve_remaining": 0,
             }
             sub_res = _exec_agent(
-                child, by_name, "process", child_inputs, child_approval_state, trace, events, budget_state, sandbox_root
+                child, by_name, "process", child_inputs, child_approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
             )
             if sub_res["status"] == "AWAITING_HUMAN":
                 return sub_res
         elif stmt.kind == "emit":
-            vals = [_eval_expr(a, env, trace, budget_state, sandbox_root) for a in stmt.data["args"]]
+            vals = [
+                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell) for a in stmt.data["args"]
+            ]
             ev = {"event": stmt.data["event"], "args": vals}
             events.append(ev)
             trace.append({"op": "emit", **ev})
         elif stmt.kind == "return":
-            return_val = _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root)
-            break
+            return_val = _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell)
+            return {"status": "COMPLETED", "result": return_val, "returned": True}
         elif stmt.kind == "expr":
-            _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root)
+            _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell)
 
-    return {"status": "COMPLETED", "result": return_val}
+    return {"status": "COMPLETED", "result": return_val, "returned": False}
+
+
+def _exec_agent(
+    ag: AgentDecl,
+    by_name: dict[str, AgentDecl],
+    fn_name: str,
+    inputs: dict[str, Any],
+    approval_state: dict[str, Any],
+    trace: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    budget_state: dict[str, Any],
+    sandbox_root: Path | None,
+    allow_real_shell: bool = False,
+) -> dict[str, Any]:
+    fn = next((f for f in ag.functions if f.name == fn_name), None)
+    if not fn:
+        raise RuntimeError(f"Function '{fn_name}' not found in agent '{ag.name}'")
+
+    env: dict[str, Any] = dict(inputs)
+    return _exec_block(
+        fn.body, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
+    )
 
 
 def run_source(
@@ -328,6 +392,7 @@ def run_source(
     human_approved: bool = False,
     approved_ids: set[str] | list[str] | None = None,
     sandbox_root: Path | None = None,
+    allow_real_shell: bool = False,
 ) -> dict[str, Any]:
     agents: list[AgentDecl] = parse(source)
     diags = verify_agents(agents)
@@ -350,15 +415,21 @@ def run_source(
     }
 
     res = _exec_agent(
-        ag, by_name, fn_name, dict(inputs or {}), approval_state, trace, events, budget_state, sandbox_root
+        ag, by_name, fn_name, dict(inputs or {}), approval_state, trace, events, budget_state, sandbox_root, allow_real_shell
     )
     if res["status"] == "AWAITING_HUMAN":
         return res
 
     trace_hash = hashlib.sha256(json.dumps(trace, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    modes = []
+    if sandbox_root:
+        modes.append("sandbox_fs_read")
+    if allow_real_shell:
+        modes.append("sandbox_shell")
+    mode_label = "+".join(modes) + "+simulator" if modes else "simulator"
     return {
         "status": "COMPLETED",
-        "mode": "sandbox_fs_read+simulator" if sandbox_root else "simulator",
+        "mode": mode_label,
         "agent": ag.name,
         "result": res["result"],
         "shared_calls_used": budget_state["calls"],

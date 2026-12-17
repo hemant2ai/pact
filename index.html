@@ -47,7 +47,7 @@
       <span class="sub">→</span>
       <span class="stage" id="st-parse">2. Parser</span>
       <span class="sub">→</span>
-      <span class="stage" id="st-check">3. Static Checker (E001–E007)</span>
+      <span class="stage" id="st-check">3. Static Checker (E001–E008)</span>
       <span class="sub">→</span>
       <span class="stage" id="st-run">4. Simulator</span>
     </div>
@@ -95,7 +95,8 @@ const DIAG_HELP = {
   E004: "Static budget overflow: function call count exceeds declared budget calls.",
   E005: "Taint flow: untrusted input reaches a sensitive sink or non-Tainted spawn parameter without validate() or scoped require_human().",
   E006: "Spawn violation: unknown child agent or child budget exceeds parent budget.",
-  E007: "Invalid validator: generic sanitize() is disallowed; use sink-compatible validate(expr, contract)."
+  E007: "Invalid validator: generic sanitize() is disallowed; use sink-compatible validate(expr, contract).",
+  E008: "Static type mismatch: return value type does not match the declared function return type."
 };
 
 const SAFE_SRC = `// Safe, capability-checked financial agent in pact

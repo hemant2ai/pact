@@ -4,7 +4,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-KEYWORDS = {"agent", "cap", "budget", "fn", "let", "require_human", "emit", "when", "return", "spawn", "true", "false"}
+KEYWORDS = {
+    "agent",
+    "cap",
+    "budget",
+    "fn",
+    "let",
+    "if",
+    "else",
+    "repeat",
+    "require_human",
+    "emit",
+    "when",
+    "return",
+    "spawn",
+    "true",
+    "false",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +98,12 @@ def tokenize(source: str) -> list[Token]:
         if ch.isdigit():
             start_col = col
             j = i
+            dots = 0
             while j < n and (source[j].isdigit() or source[j] == "."):
+                if source[j] == ".":
+                    dots += 1
+                    if dots > 1:
+                        raise LexError(f"Malformed number literal at line {line}:{start_col}")
                 j += 1
             tokens.append(Token("NUMBER", source[i:j], line, start_col))
             col += j - i

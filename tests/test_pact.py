@@ -327,6 +327,38 @@ class TestPactLanguage(unittest.TestCase):
         self.assertEqual(child_paused["status"], "AWAITING_HUMAN")
         self.assertEqual(child_paused["agent"], "Child")
 
+    def test_if_else_repeat_and_real_shell_adapter(self) -> None:
+        rep_src = """
+        agent Repeater {
+          cap db.write("ledger")
+          budget calls <= 2, cost_usd <= 0.10
+          fn process(x: Json) -> Str {
+            repeat 2 {
+              let row = db.write("ledger", "ok")
+            }
+            return "done"
+          }
+        }
+        """
+        res = run_source(rep_src)
+        self.assertEqual(res["status"], "COMPLETED")
+        self.assertEqual(res["shared_calls_used"], 2)
+        self.assertEqual(res["result"], "done")
+
+        sh_src = """
+        agent PyCheck {
+          cap shell.exec("python")
+          budget calls <= 1, cost_usd <= 0.15
+          fn process(flag: Tainted) -> Result {
+            let safe_flag = validate(flag, "identifier")
+            return shell.exec("python", "-V")
+          }
+        }
+        """
+        sh_res = run_source(sh_src, inputs={"flag": "ok"}, allow_real_shell=True)
+        self.assertEqual(sh_res["mode"], "sandbox_shell+simulator")
+        self.assertIn("Python", sh_res["result"])
+
 
 if __name__ == "__main__":
     unittest.main()
