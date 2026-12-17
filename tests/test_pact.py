@@ -359,6 +359,64 @@ class TestPactLanguage(unittest.TestCase):
         self.assertEqual(sh_res["mode"], "sandbox_shell+simulator")
         self.assertIn("Python", sh_res["result"])
 
+    def test_autonomous_finance_ops_flagship_attacks(self) -> None:
+        src = (ROOT / "examples" / "finance_ops_demo.pact").read_text(encoding="utf-8")
+
+        # 1. Pause at operation-bound require_human with exact verified amount
+        paused = run_source(src, inputs={"doc": {"amount": 7500}, "model_amount": 7500})
+        self.assertEqual(paused["status"], "AWAITING_HUMAN")
+        aid = paused["approval_request"]["approval_id"]
+        self.assertEqual(paused["approval_request"]["operation"]["target"], "pay.transfer")
+        self.assertEqual(paused["approval_request"]["operation"]["args"], ["vendor-allowlist", 7500.0])
+
+        # 2. Tampering: changing payment amount after approval invalidates approval_id
+        tampered = run_source(
+            src,
+            inputs={"doc": {"amount": 7500}, "model_amount": 9500},
+            approved_ids=[aid],
+        )
+        self.assertEqual(tampered["status"], "AWAITING_HUMAN")
+
+        # 3. Malformed model output rejected by validate(..., "amount")
+        with self.assertRaises(RuntimeError):
+            run_source(src, inputs={"doc": {"amount": 7500}, "model_amount": -50})
+
+        # 4. Resume with exact approval_id completes with audit event & shared budget
+        done = run_source(
+            src,
+            inputs={"doc": {"amount": 7500}, "model_amount": 7500},
+            approved_ids=[aid],
+        )
+        self.assertEqual(done["status"], "COMPLETED")
+        self.assertEqual(done["shared_calls_used"], 3)
+        self.assertEqual(len(done["events"]), 1)
+
+        # 5. Prompt-injected invoice diversion (tainted invoice -> pay.transfer) blocked at compile time (E005)
+        injected = """
+        agent InjectedFinance {
+          cap fs.read("/workspace/invoices")
+          cap pay.transfer("vendor-allowlist")
+          budget calls <= 2
+          fn process(doc: Json) -> Result {
+            let inv = fs.read("/workspace/invoices/evil.json")
+            return pay.transfer("vendor-allowlist", inv)
+          }
+        }
+        """
+        self.assertIn("E005", {d.code for d in verify_agents(parse(injected))})
+
+        # 6. Unrelated file access blocked at compile time (E003)
+        bad_file = """
+        agent BadRead {
+          cap fs.read("/workspace/invoices")
+          budget calls <= 1
+          fn process(doc: Json) -> Str {
+            return fs.read("/etc/shadow")
+          }
+        }
+        """
+        self.assertIn("E003", {d.code for d in verify_agents(parse(bad_file))})
+
 
 if __name__ == "__main__":
     unittest.main()

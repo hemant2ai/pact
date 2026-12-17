@@ -3,7 +3,7 @@
 > **Research Prototype:** Static capability, canonicalized scope, budget, taint-flow, and scoped human-approval verifier + deterministic simulator (with optional local `fs.read` sandbox).
 
 **Live Browser Playground (1:1 JS port of the Python compiler):** https://hemant2ai.github.io/pact/  
-**Specification & Threat Model:** [docs/SPECIFICATION.md](docs/SPECIFICATION.md)
+**Specification & Threat Model:** [docs/SPECIFICATION.md](docs/SPECIFICATION.md) · **Long-Term Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md)
 
 ---
 
