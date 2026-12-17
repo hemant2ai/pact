@@ -460,6 +460,40 @@ class TestPactLanguage(unittest.TestCase):
             fs_calls = [t for t in resumed["trace"] if t.get("op") == "call" and t.get("target") == "fs.read"]
             self.assertEqual(len(fs_calls), 1)
 
+    def test_isolated_worker_strips_secrets_and_reads_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv_dir = root / "workspace" / "invoices"
+            inv_dir.mkdir(parents=True)
+            (inv_dir / "sec.txt").write_text("SAFE_DOC", encoding="utf-8")
+
+            src = """
+            agent IsoReader {
+              cap fs.read("/workspace/invoices")
+              budget calls <= 2, cost_usd <= 0.10
+              fn process(x: Json) -> Str {
+                let d = fs.read("/workspace/invoices/sec.txt")
+                return validate(d, "identifier")
+              }
+            }
+            """
+            res = run_source(src, sandbox_root=root, isolated=True)
+            self.assertEqual(res["result"], "SAFE_DOC")
+            self.assertEqual(res["trace"][0]["mode"], "isolated_sandbox_fs_read")
+
+        # Verify stripped_env does NOT leak secret env vars like OPENAI_API_KEY
+        from pact.sandbox_worker import stripped_env
+
+        old = os.environ.get("OPENAI_API_KEY")
+        os.environ["OPENAI_API_KEY"] = "sk-test-secret-should-be-stripped"
+        try:
+            self.assertNotIn("OPENAI_API_KEY", stripped_env())
+        finally:
+            if old is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ from typing import Any
 
 from pact.checker import verify_agents
 from pact.parser import AgentDecl, parse
+from pact.sandbox_worker import run_isolated_tool, stripped_env
 
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -86,6 +87,7 @@ def _eval_expr(
     sandbox_root: Path | None,
     allow_real_shell: bool = False,
     model_adapter: Any = None,
+    isolated: bool = False,
 ) -> Any:
     t = expr["type"]
     if t in ("str", "num", "bool"):
@@ -99,7 +101,10 @@ def _eval_expr(
         return cur
     if t == "call":
         target = expr["target"]
-        args = [_eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter) for a in expr["args"]]
+        args = [
+            _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter, isolated)
+            for a in expr["args"]
+        ]
         if target == "validate":
             val = args[0] if args else ""
             contract = str(args[1]) if len(args) > 1 else ""
@@ -121,29 +126,49 @@ def _eval_expr(
                 )
 
         if target == "fs.read" and sandbox_root is not None and args:
-            rel = str(args[0]).lstrip("/")
-            resolved = (sandbox_root / rel).resolve()
-            root_resolved = sandbox_root.resolve()
-            if not resolved.is_relative_to(root_resolved):
-                raise RuntimeError(f"Sandbox escape blocked: {resolved}")
-            if not resolved.exists():
-                content = ""
+            if isolated:
+                res = run_isolated_tool("fs.read", [str(args[0])], sandbox_root=sandbox_root)
+                content = str(res.get("output", ""))
+                mode_name = "isolated_sandbox_fs_read"
             else:
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open(resolved, flags)
-                with os.fdopen(fd, "r", encoding="utf-8") as fh:
-                    content = fh.read()
-            trace.append({"op": "call", "target": target, "args": args, "cost_usd": cost, "mode": "sandbox"})
+                rel = str(args[0]).lstrip("/")
+                resolved = (sandbox_root / rel).resolve()
+                root_resolved = sandbox_root.resolve()
+                if not resolved.is_relative_to(root_resolved):
+                    raise RuntimeError(f"Sandbox escape blocked: {resolved}")
+                if not resolved.exists():
+                    content = ""
+                else:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(resolved, flags)
+                    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                        content = fh.read()
+                mode_name = "sandbox"
+            trace.append({"op": "call", "target": target, "args": args, "cost_usd": cost, "mode": mode_name})
             return content
 
         if target == "shell.exec" and allow_real_shell and args:
             cmd = [str(a) for a in args]
+            if isolated:
+                res = run_isolated_tool("shell.exec", cmd, sandbox_root=sandbox_root)
+                trace.append(
+                    {
+                        "op": "call",
+                        "target": target,
+                        "args": args,
+                        "cost_usd": cost,
+                        "mode": "isolated_sandbox_shell",
+                        "returncode": res.get("returncode", 0),
+                    }
+                )
+                return str(res.get("output", ""))
             proc = subprocess.run(
                 cmd,
                 shell=False,
                 capture_output=True,
                 text=True,
                 timeout=5,
+                env=stripped_env(),
                 cwd=str(sandbox_root) if sandbox_root else None,
             )
             trace.append(
@@ -266,25 +291,26 @@ def _exec_block(
     allow_real_shell: bool,
     model_adapter: Any = None,
     start_idx: int = 0,
+    isolated: bool = False,
 ) -> dict[str, Any]:
     return_val: Any = None
     for idx in range(start_idx, len(stmts)):
         stmt = stmts[idx]
         if stmt.kind == "let":
             env[stmt.data["name"]] = _eval_expr(
-                stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter
+                stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter, isolated
             )
         elif stmt.kind == "if":
             branch = stmt.data["then"] if _eval_cond(stmt.data["cond"], env, trace, budget_state, sandbox_root) else stmt.data["else"]
             sub = _exec_block(
-                branch, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter
+                branch, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, 0, isolated
             )
             if sub["status"] == "AWAITING_HUMAN" or sub.get("returned"):
                 return sub
         elif stmt.kind == "repeat":
             for _ in range(int(stmt.data["count"])):
                 sub = _exec_block(
-                    stmt.data["body"], ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter
+                    stmt.data["body"], ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, 0, isolated
                 )
                 if sub["status"] == "AWAITING_HUMAN" or sub.get("returned"):
                     return sub
@@ -344,7 +370,7 @@ def _exec_block(
             child_name = stmt.data["agent"]
             child = by_name[child_name]
             child_args = [
-                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter) for a in stmt.data.get("args", [])
+                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter, isolated) for a in stmt.data.get("args", [])
             ]
             trace.append({"op": "spawn", "parent": ag.name, "child": child_name, "args": child_args})
             child_inputs = dict(inputs)
@@ -356,22 +382,22 @@ def _exec_block(
                 "single_approve_remaining": 0,
             }
             sub_res = _exec_agent(
-                child, by_name, "process", child_inputs, child_approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter
+                child, by_name, "process", child_inputs, child_approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, 0, isolated
             )
             if sub_res["status"] == "AWAITING_HUMAN":
                 return sub_res
         elif stmt.kind == "emit":
             vals = [
-                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter) for a in stmt.data["args"]
+                _eval_expr(a, env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter, isolated) for a in stmt.data["args"]
             ]
             ev = {"event": stmt.data["event"], "args": vals}
             events.append(ev)
             trace.append({"op": "emit", **ev})
         elif stmt.kind == "return":
-            return_val = _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter)
+            return_val = _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter, isolated)
             return {"status": "COMPLETED", "result": return_val, "returned": True}
         elif stmt.kind == "expr":
-            _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter)
+            _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root, allow_real_shell, model_adapter, isolated)
 
     return {"status": "COMPLETED", "result": return_val, "returned": False}
 
@@ -389,6 +415,7 @@ def _exec_agent(
     allow_real_shell: bool = False,
     model_adapter: Any = None,
     start_idx: int = 0,
+    isolated: bool = False,
 ) -> dict[str, Any]:
     fn = next((f for f in ag.functions if f.name == fn_name), None)
     if not fn:
@@ -396,7 +423,7 @@ def _exec_agent(
 
     env: dict[str, Any] = dict(inputs)
     return _exec_block(
-        fn.body, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, start_idx
+        fn.body, ag, by_name, env, inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, start_idx, isolated
     )
 
 
@@ -411,6 +438,7 @@ def run_source(
     allow_real_shell: bool = False,
     model_adapter: Any = None,
     checkpoint_path: Path | None = None,
+    isolated: bool = False,
 ) -> dict[str, Any]:
     agents: list[AgentDecl] = parse(source)
     diags = verify_agents(agents)
@@ -447,7 +475,7 @@ def run_source(
     }
 
     res = _exec_agent(
-        ag, by_name, fn_name, env_inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, start_idx
+        ag, by_name, fn_name, env_inputs, approval_state, trace, events, budget_state, sandbox_root, allow_real_shell, model_adapter, start_idx, isolated
     )
     if res["status"] == "AWAITING_HUMAN":
         if checkpoint_path is not None and "resume_idx" in res:

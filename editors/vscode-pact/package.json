@@ -1,0 +1,25 @@
+{
+  "name": "pact-lang",
+  "displayName": "pact Agent Language",
+  "description": "Syntax highlighting for capability-safe .pact AI agent programs",
+  "version": "0.3.0",
+  "publisher": "hemant2ai",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "pact",
+        "aliases": ["pact", "PACT"],
+        "extensions": [".pact"]
+      }
+    ],
+    "grammars": [
+      {
+        "language": "pact",
+        "scopeName": "source.pact",
+        "path": "./syntaxes/pact.tmLanguage.json"
+      }
+    ]
+  }
+}

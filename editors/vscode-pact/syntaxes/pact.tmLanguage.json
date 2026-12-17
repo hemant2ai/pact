@@ -1,0 +1,47 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "pact",
+  "scopeName": "source.pact",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#numbers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [{ "name": "comment.line.double-slash.pact", "match": "//.*$" }]
+    },
+    "strings": {
+      "patterns": [{
+        "name": "string.quoted.double.pact",
+        "begin": "\"",
+        "end": "\"",
+        "patterns": [{ "name": "constant.character.escape.pact", "match": "\\\\." }]
+      }]
+    },
+    "keywords": {
+      "patterns": [{
+        "name": "keyword.control.pact",
+        "match": "\\b(agent|cap|budget|fn|let|if|else|repeat|require_human|when|emit|spawn|return|true|false)\\b"
+      }]
+    },
+    "types": {
+      "patterns": [{
+        "name": "support.type.pact",
+        "match": "\\b(Str|Int|Float|Bool|Json|Result|Void|Tainted|Untrusted)\\b"
+      }]
+    },
+    "builtins": {
+      "patterns": [{
+        "name": "support.function.pact",
+        "match": "\\b(validate|fs\\.read|net\\.get|net\\.post|net\\.fetch|web\\.fetch|mail\\.read|shell\\.exec|pay\\.transfer|db\\.write|db\\.delete|model\\.reason|model\\.plan)\\b"
+      }]
+    },
+    "numbers": {
+      "patterns": [{ "name": "constant.numeric.pact", "match": "\\b\\d+(?:\\.\\d+)?\\b" }]
+    }
+  }
+}

@@ -34,6 +34,7 @@ def main() -> None:
     p_run.add_argument("--sandbox-root", type=Path, default=None, help="Optional local directory for real fs.read")
     p_run.add_argument("--allow-real-shell", action="store_true", help="Allow declared cap shell.exec binaries via subprocess (shell=False)")
     p_run.add_argument("--checkpoint", type=Path, default=None, help="Save/resume durable workflow state at require_human gates")
+    p_run.add_argument("--isolate", action="store_true", help="Run sandboxed tools in a stripped-env subprocess worker")
 
     args = parser.parse_args()
     source = args.file.read_text(encoding="utf-8")
@@ -59,6 +60,7 @@ def main() -> None:
                 sandbox_root=args.sandbox_root,
                 allow_real_shell=args.allow_real_shell,
                 checkpoint_path=args.checkpoint,
+                isolated=args.isolate,
             )
             print(json.dumps(res, indent=2))
         except PactCompileError as exc:
