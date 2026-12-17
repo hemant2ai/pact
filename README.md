@@ -1,47 +1,49 @@
-# pact (`hemant2ai/pact`) — Static Capability & Taint-Flow Verifier Prototype for Agent DSLs
+# pact — A Safety-Oriented Research Language for AI Agents
 
-**`hemant2ai/pact` is a prototype static capability, budget, and taint-flow verifier + sandboxed simulator for AI agent workflows, built in zero-dependency Python with an interactive browser playground.**
+> **Research Prototype:** Static capability, canonicalized scope, budget, taint-flow, and scoped human-approval verifier + deterministic simulator (with optional local `fs.read` sandbox).
 
-> **Name Disambiguation:** `hemant2ai/pact` is an independent static-analysis & DSL prototype. It is **not** Kadena's `pact` smart-contract language, ACM's *Pact (Programmatic Agent Control Types)*, Gabriel Lars Sabadin's *PACT*, or `kikotvit/pact-lang`.
-
----
-
-## Honest Scope: Static Verifier + Simulator (Not a Production Compiler)
-- **What is enforced statically (`pact/checker.py`):**
-  - **`E001` / `E004` (`budget`):** Requires `calls <= N` / `cost_usd <= X` and checks static call counts.
-  - **`E002` / `E003` (`cap` + Canonicalized Scopes):** Rejects undeclared side effects (`fs.*`, `net.*`, `shell.*`, `pay.*`, `db.*`), rejects **non-literal** dynamic scope arguments, and resolves `../`, `%2e%2e`, Unicode NFKC, and `~` before checking scopes.
-  - **`E005` (Taint Flow):** Tracks untrusted sources (`fs.read`, `net.get`, `web.fetch`, `mail.read`) and blocks flows into sensitive sinks unless passed through `sanitize()` or gated by `require_human()` on that variable.
-  - **`E006` (`spawn`):** Blocks child agents whose budgets exceed parent bounds.
-- **Simulator vs. Real Sandbox (`pact/runtime.py`):**
-  - By default, `pact run` runs in **`mode: "simulator"`** (returns `sim:...` placeholders while enforcing shared `calls` and `cost_usd` budgets and `require_human` checkpoints).
-  - Pass `--sandbox-root <dir>` to enable real, path-canonicalized `fs.read` inside that directory. Type annotations (`Json`, `Result`) are currently syntactic documentation, and general loops/arbitrary `if` branching are not yet implemented.
+**Live Browser Playground (1:1 JS port of the Python compiler):** https://hemant2ai.github.io/pact/  
+**Specification & Threat Model:** [docs/SPECIFICATION.md](docs/SPECIFICATION.md)
 
 ---
 
-## Related Work
-- **SIGIL** — Capability-secure language design for agent-authored code.
-- **Scala 3 Capture Checking** — Tracked capabilities in type systems for safe agent execution.
-- **Corvid** — Compile-time budgets over model calls.
-- **Kadena Pact / ACM Pact / PACT Toolkit** — Distinct smart-contract and typed agent-contract languages.
+## What `pact` Explores
+
+`pact` treats agent safety boundaries as explicit source-level declarations checked before execution:
+
+1. **Capability & Scope Declarations (`E002`, `E003`):** Side-effecting calls (`fs.`, `net.`, `shell.`, `pay.`, `db.`) must match a declared `cap`, with literal scope arguments checked after URL-decoding, Unicode NFKC normalization, `~` blocking, and POSIX path canonicalization.
+2. **Resource Budgets (`E001`, `E004`, `E006`):** Every agent must declare a `budget` (`calls <= N`, optional `cost_usd <= X`). Static analysis bounds per-function calls; runtime execution meters shared calls and **estimated** tool cost across parent and `spawn`ed child agents.
+3. **Taint Tracking & Sink-Typed Validation (`E005`, `E007`):** Untrusted sources (`fs.read`, `net.get`, `web.fetch`, `mail.read`, `Tainted` params) cannot flow into sensitive sinks (`shell.`, `pay.`, `db.write`, `db.delete`, `net.post`) or non-`Tainted` `spawn` params. Generic `sanitize()` is disallowed (`E007`); callers must use sink-compatible `validate(expr, "identifier"|"int"|"amount"|"json"|"url")`.
+4. **Scoped Human Approval (`require_human`):** Pauses with `AWAITING_HUMAN`, emitting an `approval_request` (`approval_id`, `agent`, `prompt`, `context`). `--approve-id` binds approval to that exact gate; `--approve` authorizes at most one gate.
+
+---
+
+## Honest Scope & Limitations
+
+- **Simulator vs. Sandbox:** Browser playground and default CLI runs execute in **`simulator` mode** (`sim:...` placeholders). Real local file reads are available only via CLI `--sandbox-root <dir>` (`mode: "sandbox_fs_read+simulator"`), which resolves paths and symlinks inside the sandbox root.
+- **Estimated Costs:** `estimated_cost_usd` uses fixed per-tool prototype weights, **not** provider-reported API billing.
+- **Small Language Subset:** No general loops, arbitrary `if/else` branching, or static checking of `Json`/`Result` type annotations yet.
+- **Name Disambiguation:** This repo is **not** Kadena's smart-contract language (`Pact`), ACM's `Pact` (Programmatic Agent Control Types), Gabriel Lars Sabadin's `PACT` toolkit, or `pact-lang`.
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Verify a safe agent (passes static capability, scope & budget checks)
+# 1. Static check only
 python scripts/pact_cli.py check examples/invoice_agent.pact
+python scripts/pact_cli.py check examples/unsafe_exfiltrate.pact   # fails E002 + E003
 
-# 2. Try verifying a rogue agent (blocked at compile time with E002 + E003!)
-python scripts/pact_cli.py check examples/unsafe_exfiltrate.pact
-
-# 3. Run the safe agent (pauses at require_human when amount > 5000)
+# 2. Run simulator (pauses at require_human with approval_id)
 python scripts/pact_cli.py run examples/invoice_agent.pact --inputs '{"doc":{"amount":7500}}'
+
+# 3. Approve a single gate or exact approval_id
 python scripts/pact_cli.py run examples/invoice_agent.pact --inputs '{"doc":{"amount":7500}}' --approve
 
-# 4. Run tests (including adversarial traversal & taint tests)
-python -m unittest discover -s tests -v
-```
+# 4. Run multi-agent spawn with shared budget
+python scripts/pact_cli.py run examples/multi_agent_spawn.pact
 
-## License
-[Apache-2.0](LICENSE)
+# 5. Run Python unit/adversarial tests + Browser JS parity suite
+python -m unittest discover -s tests -v
+node tests/test_browser_parity.mjs
+```
