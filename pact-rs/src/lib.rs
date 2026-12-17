@@ -792,32 +792,34 @@ fn collect_expr_calls<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a [Expr], us
     }
 }
 
-fn static_tool_cost(target: &str) -> f64 {
+pub fn static_tool_cost_micro(target: &str) -> Result<u64, String> {
     if target.starts_with("fs.") {
-        0.01
+        Ok(10_000)
     } else if target.starts_with("db.") {
-        0.02
+        Ok(20_000)
+    } else if target.starts_with("memory.") {
+        Ok(10_000)
     } else if target.starts_with("model.") {
-        0.03
+        Ok(30_000)
     } else if target.starts_with("net.") {
-        0.05
+        Ok(50_000)
     } else if target.starts_with("pay.") || target.starts_with("shell.") {
-        0.10
+        Ok(100_000)
     } else {
-        0.01
+        Err(format!("Unknown tool cost category for '{}' (fail-closed)", target))
     }
 }
 
-fn static_block_cost(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visiting: &HashSet<String>) -> f64 {
-    let mut total = 0.0_f64;
+fn static_block_cost_micro(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visiting: &HashSet<String>) -> u64 {
+    let mut total = 0_u64;
     for stmt in stmts {
         match stmt {
             Stmt::If { then_body, else_body, .. } => {
-                total += static_block_cost(then_body, by_name, visiting)
-                    .max(static_block_cost(else_body, by_name, visiting));
+                total += static_block_cost_micro(then_body, by_name, visiting)
+                    .max(static_block_cost_micro(else_body, by_name, visiting));
             }
             Stmt::Repeat { count, body } => {
-                total += (*count as f64) * static_block_cost(body, by_name, visiting);
+                total += (*count as u64) * static_block_cost_micro(body, by_name, visiting);
             }
             Stmt::Spawn { agent, args, .. } => {
                 for a in args {
@@ -825,7 +827,7 @@ fn static_block_cost(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visi
                     collect_expr_calls(a, &mut calls);
                     for (t, _, _) in calls {
                         if is_side_effect(t) {
-                            total += static_tool_cost(t);
+                            total += static_tool_cost_micro(t).unwrap_or(0);
                         }
                     }
                 }
@@ -834,7 +836,7 @@ fn static_block_cost(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visi
                         if let Some(cfn) = child.functions.iter().find(|f| f.name == "process") {
                             let mut next = visiting.clone();
                             next.insert(agent.clone());
-                            total += static_block_cost(&cfn.body, by_name, &next);
+                            total += static_block_cost_micro(&cfn.body, by_name, &next);
                         }
                     }
                 }
@@ -844,7 +846,7 @@ fn static_block_cost(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visi
                 collect_expr_calls(expr, &mut calls);
                 for (t, _, _) in calls {
                     if is_side_effect(t) {
-                        total += static_tool_cost(t);
+                        total += static_tool_cost_micro(t).unwrap_or(0);
                     }
                 }
             }
@@ -854,7 +856,7 @@ fn static_block_cost(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visi
                     collect_expr_calls(a, &mut calls);
                     for (t, _, _) in calls {
                         if is_side_effect(t) {
-                            total += static_tool_cost(t);
+                            total += static_tool_cost_micro(t).unwrap_or(0);
                         }
                     }
                 }
@@ -862,7 +864,7 @@ fn static_block_cost(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visi
             Stmt::RequireHuman { .. } => {}
         }
     }
-    (total * 1_000_000.0).round() / 1_000_000.0
+    total
 }
 
 fn static_block_calls(stmts: &[Stmt], by_name: &HashMap<String, &AgentDecl>, visiting: &HashSet<String>) -> (usize, bool) {
@@ -987,11 +989,9 @@ fn verify_block(
     diags: &mut Vec<Diagnostic>,
 ) -> usize {
     let mut call_count = 0usize;
-    let mut one_shot_approved: HashSet<String> = HashSet::new();
     for stmt in stmts {
         match stmt {
             Stmt::If { cond: _, then_body, else_body } => {
-                one_shot_approved.clear();
                 let mut t1 = tainted.clone();
                 let c1 = verify_block(then_body, ag, fn_decl, by_name, caps, &mut t1, &mut validated.clone(), &mut var_types.clone(), diags);
                 let mut t2 = tainted.clone();
@@ -1003,17 +1003,12 @@ fn verify_block(
                 continue;
             }
             Stmt::Repeat { count, body } => {
-                one_shot_approved.clear();
                 let bc = verify_block(body, ag, fn_decl, by_name, caps, tainted, validated, var_types, diags);
                 call_count += count * bc;
                 continue;
             }
-            Stmt::RequireHuman { cond } => {
-                one_shot_approved.clear();
-                if let Some(c) = cond {
-                    expr_vars(&c.left, &mut one_shot_approved);
-                    expr_vars(&c.right, &mut one_shot_approved);
-                }
+            Stmt::RequireHuman { cond: _ } => {
+                // Human approval never clears or exempts taint; only validate(expr, contract) does.
                 continue;
             }
             Stmt::Let { name, expr, .. } => {
@@ -1141,9 +1136,8 @@ fn verify_block(
                 });
             }
             if is_sensitive_sink(target) {
-                let eff_tainted: HashSet<String> = tainted.difference(&one_shot_approved).cloned().collect();
                 for a in args {
-                    if expr_is_tainted(a, &eff_tainted) {
+                    if expr_is_tainted(a, tainted) {
                         diags.push(Diagnostic {
                             code: "E005",
                             message: format!("Tainted data flows into sensitive sink '{}'", target),
@@ -1187,7 +1181,6 @@ fn verify_block(
                 }
             }
         }
-        one_shot_approved.clear();
     }
     call_count
 }
@@ -1238,8 +1231,10 @@ pub fn verify_agents(agents: &[AgentDecl]) -> Vec<Diagnostic> {
                 if let Some(max_usd) = b.max_cost_usd {
                     let mut vis = HashSet::new();
                     vis.insert(ag.name.clone());
-                    let est = static_block_cost(&f.body, &by_name, &vis);
-                    if est > max_usd {
+                    let est_micro = static_block_cost_micro(&f.body, &by_name, &vis);
+                    let max_micro = (max_usd * 1_000_000.0).round() as u64;
+                    if est_micro > max_micro {
+                        let est = (est_micro as f64) / 1_000_000.0;
                         diags.push(Diagnostic {
                             code: "E004",
                             message: format!("Static estimated cost (${:.2}) exceeds budget cost_usd <= {}", est, max_usd),

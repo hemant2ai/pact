@@ -262,10 +262,8 @@ def _verify_block(
     diags: list[CheckDiagnostic],
 ) -> int:
     call_count = 0
-    one_shot_approved: set[str] = set()
     for stmt in stmts:
         if stmt.kind == "if":
-            one_shot_approved.clear()
             t1 = set(tainted_vars)
             c1 = dict(validated_contracts)
             vt1 = dict(var_types)
@@ -282,7 +280,6 @@ def _verify_block(
             continue
 
         if stmt.kind == "repeat":
-            one_shot_approved.clear()
             body_calls = _verify_block(
                 stmt.data["body"], ag, fn, by_name, declared_caps, tainted_vars, validated_contracts, var_types, diags
             )
@@ -290,11 +287,7 @@ def _verify_block(
             continue
 
         if stmt.kind == "require_human":
-            # Never clear taint globally; only authorize gated_vars for the single immediately-following statement.
-            one_shot_approved.clear()
-            cond = stmt.data.get("cond")
-            if cond:
-                one_shot_approved.update(_expr_vars(cond["left"]) | _expr_vars(cond["right"]))
+            # Human approval never clears or exempts taint; only validate(expr, contract) does.
             continue
 
         if stmt.kind == "let":
@@ -398,14 +391,13 @@ def _verify_block(
 
             if target.startswith(SENSITIVE_SINKS):
                 allowed_contracts = _allowed_contracts_for_sink(target)
-                effective_tainted = tainted_vars - one_shot_approved
                 for a in args:
-                    if _expr_is_tainted(a, effective_tainted):
-                        bad_vars = sorted(_expr_vars(a) & effective_tainted) or ["untrusted_expr"]
+                    if _expr_is_tainted(a, tainted_vars):
+                        bad_vars = sorted(_expr_vars(a) & tainted_vars) or ["untrusted_expr"]
                         diags.append(
                             CheckDiagnostic(
                                 "E005",
-                                f"Tainted data ({', '.join(bad_vars)}) flows into sensitive sink '{target}' without validate() or require_human().",
+                                f"Tainted data ({', '.join(bad_vars)}) flows into sensitive sink '{target}' without validate().",
                                 line or stmt.line,
                             )
                         )
@@ -448,7 +440,6 @@ def _verify_block(
                                 line or stmt.line,
                             )
                         )
-        one_shot_approved.clear()
     return call_count
 
 

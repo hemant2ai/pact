@@ -87,18 +87,25 @@ def run_all_gates() -> dict[str, object]:
         "detail": f"no_global_untaint={no_global_untaint}, no_fake_complete={no_fake_complete}, docs_present={docs_present}",
     })
 
-    # Gate 7: Single-source policy & cost-table parity across Python, JS, and Rust
+    # Gate 7: Single-source policy & numeric cost-table parity across Python, JS, and Rust
     policy = json.loads((ROOT / "spec" / "pact_policy.json").read_text(encoding="utf-8"))
-    js_src = (ROOT / "web" / "pact_engine.js").read_text(encoding="utf-8")
-    rs_src = (ROOT / "pact-rs" / "src" / "lib.rs").read_text(encoding="utf-8")
-    expected_prefixes = list(policy["estimated_cost_micro_usd"].keys())
-    js_has_all = all(f'"{p}"' in js_src for p in expected_prefixes)
-    rs_has_all = all(f'"{p}"' in rs_src for p in expected_prefixes)
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from pact.checker import ESTIMATED_COST_MICRO_USD
+
+    py_ok = ESTIMATED_COST_MICRO_USD == policy["estimated_cost_micro_usd"]
+    js_rc, _, _, _ = _run(["node", "-e", (
+        "import fs from 'node:fs'; import assert from 'node:assert/strict'; "
+        "import { ESTIMATED_COST_MICRO_USD } from './web/pact_engine.js'; "
+        "const p = JSON.parse(fs.readFileSync('./spec/pact_policy.json','utf8')); "
+        "assert.deepEqual(ESTIMATED_COST_MICRO_USD, p.estimated_cost_micro_usd);"
+    )])
+    rs_ok = bool(cargo) and gates[2]["passed"]
     gates.append({
         "gate": "policy_spec_parity",
-        "passed": js_has_all and rs_has_all,
+        "passed": py_ok and (js_rc == 0) and rs_ok,
         "ms": 0.0,
-        "detail": f"categories={len(expected_prefixes)}, js_ok={js_has_all}, rs_ok={rs_has_all}",
+        "detail": f"categories={len(policy['estimated_cost_micro_usd'])}, py_ok={py_ok}, js_ok={js_rc == 0}, rs_ok={rs_ok}",
     })
 
     all_passed = all(bool(g["passed"]) for g in gates)

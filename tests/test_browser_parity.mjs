@@ -3,9 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ParseError, LexError, parse, runSource, verifyAgents } from "../web/pact_engine.js";
+import { ESTIMATED_COST_MICRO_USD, ParseError, LexError, parse, runSource, verifyAgents } from "../web/pact_engine.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const policy = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "spec", "pact_policy.json"), "utf8"));
+assert.deepEqual(ESTIMATED_COST_MICRO_USD, policy.estimated_cost_micro_usd, "JS cost table must match spec/pact_policy.json");
 const fixtures = JSON.parse(fs.readFileSync(path.join(__dirname, "shared_fixtures.json"), "utf8"));
 
 for (const fx of fixtures) {

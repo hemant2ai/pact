@@ -19,14 +19,14 @@ const SINK_ALLOWED_CONTRACTS = {
   "memory.write": new Set(["identifier", "int", "json"]),
 };
 
-const ESTIMATED_TOOL_COST_USD = {
-  "fs.": 0.01,
-  "db.": 0.02,
-  "memory.": 0.01,
-  "model.": 0.03,
-  "net.": 0.05,
-  "pay.": 0.10,
-  "shell.": 0.10,
+export const ESTIMATED_COST_MICRO_USD = {
+  "fs.": 10000,
+  "db.": 20000,
+  "memory.": 10000,
+  "model.": 30000,
+  "net.": 50000,
+  "pay.": 100000,
+  "shell.": 100000,
 };
 
 export class LexError extends SyntaxError {}
@@ -505,23 +505,30 @@ function exprIsTainted(expr, taintedVars) {
   return false;
 }
 
-function staticBlockCost(stmts, byName, visiting) {
+function toolCostMicro(target) {
+  for (const [prefix, cost] of Object.entries(ESTIMATED_COST_MICRO_USD)) {
+    if (target.startsWith(prefix)) return cost;
+  }
+  throw new Error(`Unknown tool cost category for '${target}' (fail-closed)`);
+}
+
+function staticBlockCostMicro(stmts, byName, visiting) {
   let total = 0;
   for (const stmt of stmts) {
     if (stmt.kind === "if") {
       total += Math.max(
-        staticBlockCost(stmt.data.then, byName, visiting),
-        staticBlockCost(stmt.data.else, byName, visiting)
+        staticBlockCostMicro(stmt.data.then, byName, visiting),
+        staticBlockCostMicro(stmt.data.else, byName, visiting)
       );
       continue;
     }
     if (stmt.kind === "repeat") {
-      total += Number(stmt.data.count) * staticBlockCost(stmt.data.body, byName, visiting);
+      total += Number(stmt.data.count) * staticBlockCostMicro(stmt.data.body, byName, visiting);
       continue;
     }
     for (const [target] of stmtCalls(stmt)) {
       if (SIDE_EFFECT_PREFIXES.some((p) => target.startsWith(p))) {
-        total = Number((total + toolCost(target)).toFixed(6));
+        total += toolCostMicro(target);
       }
     }
     if (stmt.kind === "spawn") {
@@ -533,7 +540,7 @@ function staticBlockCost(stmts, byName, visiting) {
           if (childFn) {
             const nextVisit = new Set(visiting);
             nextVisit.add(childName);
-            total = Number((total + staticBlockCost(childFn.body, byName, nextVisit)).toFixed(6));
+            total += staticBlockCostMicro(childFn.body, byName, nextVisit);
           }
         }
       }
@@ -638,10 +645,8 @@ function typeCompatible(expected, actual) {
 
 function verifyBlock(stmts, ag, fn, byName, declaredCaps, taintedVars, validatedContracts, varTypes, diags) {
   let callCount = 0;
-  let oneShotApproved = new Set();
   for (const stmt of stmts) {
     if (stmt.kind === "if") {
-      oneShotApproved.clear();
       const t1 = new Set(taintedVars);
       const callsThen = verifyBlock(stmt.data.then, ag, fn, byName, declaredCaps, t1, new Map(validatedContracts), new Map(varTypes), diags);
       const t2 = new Set(taintedVars);
@@ -653,17 +658,12 @@ function verifyBlock(stmts, ag, fn, byName, declaredCaps, taintedVars, validated
       continue;
     }
     if (stmt.kind === "repeat") {
-      oneShotApproved.clear();
       const bodyCalls = verifyBlock(stmt.data.body, ag, fn, byName, declaredCaps, taintedVars, validatedContracts, varTypes, diags);
       callCount += Number(stmt.data.count) * bodyCalls;
       continue;
     }
     if (stmt.kind === "require_human") {
-      oneShotApproved.clear();
-      if (stmt.data.cond) {
-        const gated = new Set([...exprVars(stmt.data.cond.left), ...exprVars(stmt.data.cond.right)]);
-        for (const g of gated) oneShotApproved.add(g);
-      }
+      // Human approval never clears or exempts taint; only validate(expr, contract) does.
       continue;
     }
     if (stmt.kind === "let") {
@@ -756,13 +756,12 @@ function verifyBlock(stmts, ag, fn, byName, declaredCaps, taintedVars, validated
       }
       if (SENSITIVE_SINKS.some((s) => target.startsWith(s))) {
         const allowedContracts = allowedContractsForSink(target);
-        const effectiveTainted = new Set([...taintedVars].filter((v) => !oneShotApproved.has(v)));
         for (const a of args) {
-          if (exprIsTainted(a, effectiveTainted)) {
-            const bad = [...exprVars(a)].filter((v) => effectiveTainted.has(v)).sort();
+          if (exprIsTainted(a, taintedVars)) {
+            const bad = [...exprVars(a)].filter((v) => taintedVars.has(v)).sort();
             diags.push({
               code: "E005",
-              message: `Tainted data (${(bad.length ? bad : ["untrusted_expr"]).join(", ")}) flows into sensitive sink '${target}' without validate() or require_human().`,
+              message: `Tainted data (${(bad.length ? bad : ["untrusted_expr"]).join(", ")}) flows into sensitive sink '${target}' without validate().`,
               line: line || stmt.line,
             });
           } else {
@@ -804,7 +803,6 @@ function verifyBlock(stmts, ag, fn, byName, declaredCaps, taintedVars, validated
         }
       }
     }
-    oneShotApproved.clear();
   }
   return callCount;
 }
@@ -849,8 +847,10 @@ export function verifyAgents(agents) {
         });
       }
       if (ag.budget && ag.budget.max_cost_usd !== null) {
-        const estCost = staticBlockCost(fn.body, byName, new Set([ag.name]));
-        if (estCost > ag.budget.max_cost_usd) {
+        const estMicro = staticBlockCostMicro(fn.body, byName, new Set([ag.name]));
+        const maxMicro = Math.round(ag.budget.max_cost_usd * 1000000);
+        if (estMicro > maxMicro) {
+          const estCost = estMicro / 1000000;
           diags.push({
             code: "E004",
             message: `Static estimated cost ($${estCost.toFixed(2)}) in '${ag.name}.${fn.name}' exceeds budget cost_usd <= ${ag.budget.max_cost_usd}.`,
@@ -864,10 +864,7 @@ export function verifyAgents(agents) {
 }
 
 function toolCost(target) {
-  for (const [prefix, cost] of Object.entries(ESTIMATED_TOOL_COST_USD)) {
-    if (target.startsWith(prefix)) return cost;
-  }
-  return 0.01;
+  return toolCostMicro(target) / 1000000;
 }
 
 function validateContract(val, contract) {
@@ -924,12 +921,12 @@ function evalExpr(expr, env, trace, budgetState) {
         throw new Error(`Shared call budget exceeded: ${budgetState.calls} > ${budgetState.max_calls}`);
       }
     }
-    const cost = toolCost(target);
-    if (budgetState.max_cost_usd !== null) {
-      budgetState.cost_usd = Number((budgetState.cost_usd + cost).toFixed(6));
-      if (budgetState.cost_usd > budgetState.max_cost_usd) {
-        throw new Error(`Shared cost_usd budget exceeded: ${budgetState.cost_usd} > ${budgetState.max_cost_usd}`);
-      }
+    const costMicro = toolCostMicro(target);
+    const cost = costMicro / 1000000;
+    budgetState.cost_micro_usd += costMicro;
+    budgetState.cost_usd = budgetState.cost_micro_usd / 1000000;
+    if (budgetState.max_cost_micro_usd !== null && budgetState.cost_micro_usd > budgetState.max_cost_micro_usd) {
+      throw new Error(`Shared cost_usd budget exceeded: ${budgetState.cost_usd} > ${budgetState.max_cost_usd}`);
     }
     trace.push({ op: "call", target, args, estimated_cost_usd: cost, mode: "simulator" });
     return `sim:${target}(${args.map((a) => String(a)).join(",")})`;
@@ -1070,11 +1067,14 @@ export function runSource(source, { fnName = "process", inputs = {}, humanApprov
   const ag = agents[0];
   const trace = [];
   const events = [];
+  const maxCostUsd = ag.budget ? ag.budget.max_cost_usd : null;
   const budgetState = {
     calls: 0,
     max_calls: ag.budget ? ag.budget.max_calls : null,
     cost_usd: 0.0,
-    max_cost_usd: ag.budget ? ag.budget.max_cost_usd : null,
+    cost_micro_usd: 0,
+    max_cost_usd: maxCostUsd,
+    max_cost_micro_usd: maxCostUsd !== null ? Math.round(maxCostUsd * 1000000) : null,
   };
   const approvalState = {
     approvedIds: new Set(approvedIds),

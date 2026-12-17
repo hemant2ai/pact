@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -32,6 +33,44 @@ def _tool_cost_micro(target: str) -> int:
         if target.startswith(prefix):
             return cost
     raise RuntimeError(f"Unknown tool cost category for '{target}' (fail-closed)")
+
+
+def _sign_approval_token(claims: dict[str, Any], secret: bytes) -> str:
+    body = json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig = hmac.new(secret, body, hashlib.sha256).hexdigest()
+    return f"{body.hex()}.{sig}"
+
+
+def _verify_approval_token(token: str, secret: bytes) -> dict[str, Any]:
+    if "." not in token:
+        raise RuntimeError("Malformed approval token")
+    body_hex, sig = token.split(".", 1)
+    body = bytes.fromhex(body_hex)
+    expected_sig = hmac.new(secret, body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        raise RuntimeError("Invalid approval token signature")
+    return json.loads(body.decode("utf-8"))
+
+
+def _approval_claims_match(
+    claims: dict[str, Any],
+    *,
+    run_id: str,
+    source_hash: str,
+    agent: str,
+    op_digest: str,
+    consumed_nonces: set[str],
+) -> bool:
+    nonce = str(claims.get("nonce", ""))
+    if not nonce or nonce in consumed_nonces:
+        return False
+    if claims.get("run_id") != run_id or claims.get("source_hash") != source_hash:
+        return False
+    if claims.get("agent") != agent or claims.get("op_digest") != op_digest:
+        return False
+    if time.time() > float(claims.get("expires_at", 0)):
+        raise RuntimeError("Approval token expired")
+    return True
 
 
 def _tool_cost(target: str) -> float:
@@ -329,20 +368,50 @@ def _exec_block(
                 }
                 approval_id = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:12]
 
+                op_digest = hashlib.sha256(
+                    json.dumps({"context": ctx, "operation": operation}, sort_keys=True).encode("utf-8")
+                ).hexdigest()[:16]
+                nonce = secrets.token_hex(6)
+                expires_at = int(time.time()) + approval_state["ttl_seconds"]
+
                 approved = False
-                if approval_id in approval_state["approved_ids"]:
+                for tok in list(approval_state["approved_tokens"]):
+                    claims = _verify_approval_token(tok, approval_state["secret"])
+                    if _approval_claims_match(
+                        claims,
+                        run_id=approval_state["run_id"],
+                        source_hash=approval_state["source_hash"],
+                        agent=ag.name,
+                        op_digest=op_digest,
+                        consumed_nonces=approval_state["consumed_nonces"],
+                    ):
+                        approval_state["consumed_nonces"].add(str(claims["nonce"]))
+                        approval_state["approved_tokens"].remove(tok)
+                        approved = True
+                        break
+                if not approved and approval_id in approval_state["approved_ids"]:
                     approval_state["approved_ids"].discard(approval_id)
                     approved = True
-                elif approval_state["single_approve_remaining"] > 0:
+                elif not approved and approval_state["single_approve_remaining"] > 0:
                     approval_state["single_approve_remaining"] -= 1
                     approved = True
 
                 if not approved:
-                    req = {
+                    token_claims = {
                         "approval_id": approval_id,
                         "run_id": approval_state["run_id"],
-                        "nonce": secrets.token_hex(6),
-                        "expires_at": int(time.time()) + approval_state["ttl_seconds"],
+                        "source_hash": approval_state["source_hash"],
+                        "nonce": nonce,
+                        "expires_at": expires_at,
+                        "agent": ag.name,
+                        "op_digest": op_digest,
+                    }
+                    req = {
+                        "approval_id": approval_id,
+                        "approval_token": _sign_approval_token(token_claims, approval_state["secret"]),
+                        "run_id": approval_state["run_id"],
+                        "nonce": nonce,
+                        "expires_at": expires_at,
                         "agent": ag.name,
                         "prompt": stmt.data["message"],
                         "context": ctx,
@@ -384,6 +453,10 @@ def _exec_block(
             # Child agents never inherit the parent's --approve flag; they require their own explicit approval_id.
             child_approval_state = {
                 "approved_ids": approval_state["approved_ids"],
+                "approved_tokens": approval_state["approved_tokens"],
+                "consumed_nonces": approval_state["consumed_nonces"],
+                "secret": approval_state["secret"],
+                "source_hash": approval_state["source_hash"],
                 "single_approve_remaining": 0,
                 "run_id": approval_state["run_id"],
                 "ttl_seconds": approval_state["ttl_seconds"],
@@ -441,6 +514,8 @@ def run_source(
     inputs: dict[str, Any] | None = None,
     human_approved: bool = False,
     approved_ids: set[str] | list[str] | None = None,
+    approved_tokens: list[str] | None = None,
+    approval_secret: bytes | None = None,
     sandbox_root: Path | None = None,
     allow_real_shell: bool = False,
     model_adapter: Any = None,
@@ -470,6 +545,8 @@ def run_source(
         "max_cost_micro_usd": round(max_cost_usd * 1_000_000) if max_cost_usd is not None else None,
     }
     run_id = secrets.token_hex(6)
+    consumed_nonces: set[str] = set()
+    secret = approval_secret or secrets.token_bytes(32)
 
     if checkpoint_path is not None and checkpoint_path.exists():
         ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
@@ -478,6 +555,7 @@ def run_source(
         if ckpt.get("expires_at") is not None and time.time() > float(ckpt["expires_at"]):
             raise RuntimeError("Checkpoint approval expired")
         run_id = str(ckpt.get("run_id", run_id))
+        consumed_nonces = set(ckpt.get("consumed_nonces", []))
         start_idx = int(ckpt.get("resume_idx", 0))
         env_inputs = dict(ckpt.get("env", env_inputs))
         budget_state = dict(ckpt.get("budget_state", budget_state))
@@ -486,7 +564,11 @@ def run_source(
 
     approval_state: dict[str, Any] = {
         "approved_ids": set(approved_ids or ()),
-        "single_approve_remaining": 1 if (human_approved and not approved_ids) else 0,
+        "approved_tokens": list(approved_tokens or ()),
+        "consumed_nonces": consumed_nonces,
+        "secret": secret,
+        "source_hash": source_hash,
+        "single_approve_remaining": 1 if (human_approved and not approved_ids and not approved_tokens) else 0,
         "run_id": run_id,
         "ttl_seconds": approval_ttl_seconds,
     }
@@ -499,6 +581,7 @@ def run_source(
             ckpt_data = {
                 "source_hash": source_hash,
                 "run_id": run_id,
+                "consumed_nonces": sorted(consumed_nonces),
                 "expires_at": res["approval_request"]["expires_at"],
                 "agent": ag.name,
                 "resume_idx": res["resume_idx"],

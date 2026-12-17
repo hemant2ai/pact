@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use pact_rs::{parse, verify_agents};
+use pact_rs::{parse, static_tool_cost_micro, verify_agents};
 
 #[derive(Debug)]
 struct Fixture {
@@ -180,6 +180,18 @@ fn load_fixtures(raw: &str) -> Vec<Fixture> {
         });
     }
     fixtures
+}
+
+#[test]
+fn rust_cost_table_matches_policy_and_fails_closed() {
+    assert_eq!(static_tool_cost_micro("fs.read").unwrap(), 10_000);
+    assert_eq!(static_tool_cost_micro("db.write").unwrap(), 20_000);
+    assert_eq!(static_tool_cost_micro("memory.read").unwrap(), 10_000);
+    assert_eq!(static_tool_cost_micro("model.reason").unwrap(), 30_000);
+    assert_eq!(static_tool_cost_micro("net.get").unwrap(), 50_000);
+    assert_eq!(static_tool_cost_micro("pay.transfer").unwrap(), 100_000);
+    assert_eq!(static_tool_cost_micro("shell.exec").unwrap(), 100_000);
+    assert!(static_tool_cost_micro("unknown.op").is_err());
 }
 
 #[test]

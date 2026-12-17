@@ -132,6 +132,11 @@
   {
     "name": "approval_does_not_clear_taint_for_later_sink",
     "source": "agent ApprovalNoGlobalUntaint {\n  cap fs.read(\"/workspace/emails\")\n  cap pay.transfer(\"vendor-allowlist\")\n  cap shell.exec(\"git\")\n  budget calls <= 4, cost_usd <= 0.50\n  fn process(doc: Json) -> Result {\n    let email = fs.read(\"/workspace/emails/msg.txt\")\n    require_human(\"Approve first use\") when email != \"\"\n    let a = pay.transfer(\"vendor-allowlist\", email)\n    return shell.exec(\"git\", email)\n  }\n}",
+    "expect_diag_codes": ["E005", "E005"]
+  },
+  {
+    "name": "require_human_does_not_untaint_next_statement",
+    "source": "agent ApprovalNoUntaintNext {\n  cap fs.read(\"/workspace/emails\")\n  cap shell.exec(\"git\")\n  budget calls <= 3, cost_usd <= 0.30\n  fn process(doc: Json) -> Result {\n    let email = fs.read(\"/workspace/emails/msg.txt\")\n    require_human(\"Approve\") when email != \"\"\n    return shell.exec(\"git\", email)\n  }\n}",
     "expect_diag_codes": ["E005"]
   },
   {

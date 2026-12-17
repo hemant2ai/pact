@@ -469,6 +469,26 @@ class TestPactLanguage(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run_source(inv_src, approved_ids=[p_exp["approval_request"]["approval_id"]], checkpoint_path=ckpt_exp)
 
+            # Signed approval_token: valid token resumes, cross-run replay and tampered tokens fail
+            secret = b"test-ephemeral-signing-secret-32b"
+            ckpt_tok = Path(tmp) / "tok.ckpt.json"
+            p_tok = run_source(
+                inv_src,
+                inputs={"doc": {"amount": 7500}},
+                checkpoint_path=ckpt_tok,
+                approval_secret=secret,
+            )
+            tok = p_tok["approval_request"]["approval_token"]
+            # Tampered signature rejected
+            with self.assertRaises(RuntimeError):
+                run_source(inv_src, approved_tokens=[tok[:-4] + "0000"], approval_secret=secret, checkpoint_path=ckpt_tok)
+            # Cross-run replay without matching run_id checkpoint stays paused
+            cross_run = run_source(inv_src, inputs={"doc": {"amount": 7500}}, approved_tokens=[tok], approval_secret=secret)
+            self.assertEqual(cross_run["status"], "AWAITING_HUMAN")
+            # Matching checkpoint + valid signed token completes
+            tok_done = run_source(inv_src, approved_tokens=[tok], approval_secret=secret, checkpoint_path=ckpt_tok)
+            self.assertEqual(tok_done["status"], "COMPLETED")
+
     def test_isolated_worker_strips_secrets_and_reads_sandbox(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
