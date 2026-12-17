@@ -1,7 +1,10 @@
-"""Static capability, budget, taint-flow, and spawn verifier for pact."""
+"""Static capability, budget, canonicalized scope, taint-flow, and spawn verifier for pact."""
 
 from __future__ import annotations
 
+import posixpath
+import unicodedata
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +20,25 @@ class CheckDiagnostic:
     code: str
     message: str
     line: int
+
+
+def canonicalize_scope_arg(raw: str) -> str:
+    """Decode URL-encoding, normalize Unicode, and resolve ../ segments fail-closed."""
+    decoded = urllib.parse.unquote(raw)
+    nfkc = unicodedata.normalize("NFKC", decoded).replace("\\", "/")
+    if nfkc.startswith("~"):
+        return "/__HOME_BLOCKED__/" + nfkc
+    norm = posixpath.normpath(nfkc)
+    return norm
+
+
+def scope_allows(scope: str, target_arg: str) -> bool:
+    c_scope = canonicalize_scope_arg(scope)
+    c_arg = canonicalize_scope_arg(target_arg)
+    if c_arg == c_scope:
+        return True
+    prefix = c_scope.rstrip("/") + "/"
+    return c_arg.startswith(prefix)
 
 
 def _collect_calls(expr: dict[str, Any]) -> list[tuple[str, list[dict[str, Any]], int]]:
@@ -86,8 +108,11 @@ def verify_agents(agents: list[AgentDecl]) -> list[CheckDiagnostic]:
 
             for stmt in fn.body:
                 if stmt.kind == "require_human":
-                    # Human approval clears taint on variables checked or gated before sinks
-                    tainted_vars.clear()
+                    # Only clear taint on variables explicitly inspected in the require_human condition
+                    cond = stmt.data.get("cond")
+                    if cond:
+                        gated_vars = _expr_vars(cond["left"]) | _expr_vars(cond["right"])
+                        tainted_vars -= gated_vars
 
                 if stmt.kind == "let":
                     if _expr_is_tainted(stmt.data["expr"], tainted_vars):
@@ -137,13 +162,21 @@ def verify_agents(agents: list[AgentDecl]) -> list[CheckDiagnostic]:
                                     line or stmt.line,
                                 )
                             )
-                        elif args and args[0].get("type") == "str":
+                        elif not args or args[0].get("type") != "str":
+                            diags.append(
+                                CheckDiagnostic(
+                                    "E003",
+                                    f"Non-literal scope argument for '{target}' cannot be statically verified (pass a literal string path/scope).",
+                                    line or stmt.line,
+                                )
+                            )
+                        else:
                             arg_val = str(args[0]["value"])
-                            if not any(arg_val.startswith(scope) for scope in declared_caps[target]):
+                            if not any(scope_allows(scope, arg_val) for scope in declared_caps[target]):
                                 diags.append(
                                     CheckDiagnostic(
                                         "E003",
-                                        f"Scope violation for '{target}': '{arg_val}' is outside declared scopes {declared_caps[target]}.",
+                                        f"Scope violation for '{target}': '{arg_val}' (canonical: '{canonicalize_scope_arg(arg_val)}') is outside {declared_caps[target]}.",
                                         line or stmt.line,
                                     )
                                 )

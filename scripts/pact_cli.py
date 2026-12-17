@@ -28,6 +28,7 @@ def main() -> None:
     p_run.add_argument("--fn", default="process")
     p_run.add_argument("--inputs", default="{}")
     p_run.add_argument("--approve", action="store_true", help="Approve require_human gates")
+    p_run.add_argument("--sandbox-root", type=Path, default=None, help="Optional local directory for real fs.read")
 
     args = parser.parse_args()
     source = args.file.read_text(encoding="utf-8")
@@ -41,7 +42,13 @@ def main() -> None:
         print("OK: All capabilities, scopes, and budgets verified.")
     elif args.cmd == "run":
         try:
-            res = run_source(source, fn_name=args.fn, inputs=json.loads(args.inputs), human_approved=args.approve)
+            res = run_source(
+                source,
+                fn_name=args.fn,
+                inputs=json.loads(args.inputs),
+                human_approved=args.approve,
+                sandbox_root=args.sandbox_root,
+            )
             print(json.dumps(res, indent=2))
         except PactCompileError as exc:
             print(str(exc), file=sys.stderr)
