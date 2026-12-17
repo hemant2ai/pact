@@ -1,0 +1,8 @@
+[package]
+name = "pact-rs"
+version = "0.3.0"
+edition = "2021"
+description = "Rust compiler frontend (lexer, parser, static capability/budget/taint/type checker) for pact"
+license = "Apache-2.0"
+
+[dependencies]
