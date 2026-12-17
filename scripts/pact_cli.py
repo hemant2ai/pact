@@ -17,6 +17,30 @@ from pact.parser import parse  # noqa: E402
 from pact.runtime import PactCompileError, run_source  # noqa: E402
 
 
+DIAG_EXPLANATIONS = {
+    "E001": "Missing budget: every agent must declare `budget calls <= N` (and optional `cost_usd <= X`).",
+    "E002": "Undeclared capability: add `cap <tool.name>(\"<scope>\")` to the agent header.",
+    "E003": "Scope violation or dynamic scope: pass a literal string inside the canonicalized `cap` scope.",
+    "E004": "Static budget overflow: worst-case call count or estimated cost_usd exceeds the declared budget.",
+    "E005": "Taint flow violation: untrusted data reaches a sensitive sink or non-Tainted spawn without validate().",
+    "E006": "Spawn violation: unknown agent, cyclic spawn, or child budget exceeding parent budget.",
+    "E007": "Invalid validator: generic sanitize() is disallowed; use sink-compatible validate(expr, contract).",
+    "E008": "Static type mismatch: return expression type does not match declared function return type.",
+}
+
+STARTER_TEMPLATE = """// Starter capability-safe agent in pact
+agent StarterAgent {
+  cap fs.read("/workspace/data")
+  budget calls <= 3, cost_usd <= 0.10
+
+  fn process(doc: Json) -> Str {
+    let raw = fs.read("/workspace/data/input.txt")
+    return validate(raw, "identifier")
+  }
+}
+"""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="pact — Capability-Safe Agent Language CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -35,6 +59,12 @@ def main() -> None:
     p_run.add_argument("--allow-real-shell", action="store_true", help="Allow declared cap shell.exec binaries via subprocess (shell=False)")
     p_run.add_argument("--checkpoint", type=Path, default=None, help="Save/resume durable workflow state at require_human gates")
     p_run.add_argument("--isolate", action="store_true", help="Run sandboxed tools in a stripped-env subprocess worker")
+
+    p_explain = sub.add_parser("explain", help="Explain a pact diagnostic code (E001-E008)")
+    p_explain.add_argument("code")
+
+    p_init = sub.add_parser("init", help="Create a starter .pact agent file")
+    p_init.add_argument("file", type=Path)
 
     args = parser.parse_args()
     source = args.file.read_text(encoding="utf-8")
@@ -66,6 +96,15 @@ def main() -> None:
         except PactCompileError as exc:
             print(str(exc), file=sys.stderr)
             sys.exit(1)
+    elif args.cmd == "explain":
+        code = args.code.upper()
+        print(f"{code}: {DIAG_EXPLANATIONS.get(code, 'Unknown diagnostic code.')}")
+    elif args.cmd == "init":
+        if args.file.exists():
+            print(f"Refusing to overwrite existing file: {args.file}", file=sys.stderr)
+            sys.exit(1)
+        args.file.write_text(STARTER_TEMPLATE, encoding="utf-8")
+        print(f"Created {args.file}")
 
 
 if __name__ == "__main__":

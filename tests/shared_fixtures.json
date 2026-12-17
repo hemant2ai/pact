@@ -128,5 +128,42 @@
     "name": "static_cost_usd_overflow",
     "source": "agent CostOverflow {\n  cap pay.transfer(\"vendor-allowlist\")\n  budget calls <= 5, cost_usd <= 0.05\n  fn process(doc: Json) -> Result {\n    return pay.transfer(\"vendor-allowlist\", 100)\n  }\n}",
     "expect_diag_codes": ["E004"]
+  },
+  {
+    "name": "approval_does_not_clear_taint_for_later_sink",
+    "source": "agent ApprovalNoGlobalUntaint {\n  cap fs.read(\"/workspace/emails\")\n  cap pay.transfer(\"vendor-allowlist\")\n  cap shell.exec(\"git\")\n  budget calls <= 4, cost_usd <= 0.50\n  fn process(doc: Json) -> Result {\n    let email = fs.read(\"/workspace/emails/msg.txt\")\n    require_human(\"Approve first use\") when email != \"\"\n    let a = pay.transfer(\"vendor-allowlist\", email)\n    return shell.exec(\"git\", email)\n  }\n}",
+    "expect_diag_codes": ["E005"]
+  },
+  {
+    "name": "model_cost_overflow",
+    "source": "agent ModelCostOver {\n  cap model.reason(\"p\")\n  budget calls <= 5, cost_usd <= 0.05\n  fn process(q: Json) -> Result {\n    let a = model.reason(\"p\", q)\n    return model.reason(\"p\", a)\n  }\n}",
+    "expect_diag_codes": ["E004"]
+  },
+  {
+    "name": "repeated_model_calls_cost_overflow",
+    "source": "agent RepeatModelCost {\n  cap model.reason(\"p\")\n  budget calls <= 5, cost_usd <= 0.08\n  fn process(q: Json) -> Result {\n    repeat 3 {\n      let r = model.reason(\"p\", q)\n    }\n    return \"ok\"\n  }\n}",
+    "expect_diag_codes": ["E004"]
+  },
+  {
+    "name": "branch_worst_case_cost_overflow",
+    "source": "agent BranchCost {\n  cap pay.transfer(\"vendor-allowlist\")\n  budget calls <= 5, cost_usd <= 0.05\n  fn process(doc: Json) -> Result {\n    if doc.amount > 10 {\n      return pay.transfer(\"vendor-allowlist\", 10)\n    } else {\n      return \"ok\"\n    }\n  }\n}",
+    "expect_diag_codes": ["E004"]
+  },
+  {
+    "name": "nested_spawn_cost_overflow",
+    "source": "agent ParentCost {\n  cap net.get(\"https://api.example\")\n  budget calls <= 5, cost_usd <= 0.08\n  fn process(x: Json) -> Result {\n    let a = net.get(\"https://api.example/1\")\n    spawn ChildCost(x)\n    return \"ok\"\n  }\n}\nagent ChildCost {\n  cap net.get(\"https://api.example\")\n  budget calls <= 2, cost_usd <= 0.06\n  fn process(y: Json) -> Result {\n    return net.get(\"https://api.example/2\")\n  }\n}",
+    "expect_diag_codes": ["E004"]
+  },
+  {
+    "name": "budget_boundary_equality_passes",
+    "source": "agent ExactBound {\n  cap fs.read(\"/workspace/invoices\")\n  cap pay.transfer(\"vendor-allowlist\")\n  budget calls <= 2, cost_usd <= 0.11\n  fn process(doc: Json) -> Result {\n    let a = fs.read(\"/workspace/invoices/a.json\")\n    return pay.transfer(\"vendor-allowlist\", doc.amount)\n  }\n}",
+    "inputs": { "doc": { "amount": 100 } },
+    "expect_diag_codes": [],
+    "expect_status": "COMPLETED"
+  },
+  {
+    "name": "memory_read_taint_blocked",
+    "source": "agent MemTaint {\n  cap memory.read(\"session\")\n  cap shell.exec(\"git\")\n  budget calls <= 2, cost_usd <= 0.20\n  fn process(q: Json) -> Result {\n    let m = memory.read(\"session\")\n    return shell.exec(\"git\", m)\n  }\n}",
+    "expect_diag_codes": ["E005"]
   }
 ]

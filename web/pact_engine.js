@@ -6,9 +6,9 @@ const KEYWORDS = new Set([
   "emit", "when", "return", "spawn", "true", "false"
 ]);
 
-const SIDE_EFFECT_PREFIXES = ["fs.", "net.", "shell.", "pay.", "db.", "model."];
-const UNTRUSTED_SOURCES = ["fs.read", "net.get", "net.fetch", "web.fetch", "mail.read", "model.reason", "model.plan"];
-const SENSITIVE_SINKS = ["shell.", "pay.", "db.write", "db.delete", "net.post"];
+const SIDE_EFFECT_PREFIXES = ["fs.", "net.", "shell.", "pay.", "db.", "model.", "memory."];
+const UNTRUSTED_SOURCES = ["fs.read", "net.get", "net.fetch", "web.fetch", "mail.read", "model.reason", "model.plan", "memory.read"];
+const SENSITIVE_SINKS = ["shell.", "pay.", "db.write", "db.delete", "net.post", "memory.write"];
 export const VALIDATOR_CONTRACTS = new Set(["identifier", "int", "amount", "json", "url"]);
 const SINK_ALLOWED_CONTRACTS = {
   "shell.": new Set(["identifier", "int"]),
@@ -16,11 +16,14 @@ const SINK_ALLOWED_CONTRACTS = {
   "db.write": new Set(["identifier", "int", "json"]),
   "db.delete": new Set(["identifier", "int"]),
   "net.post": new Set(["json", "identifier", "url"]),
+  "memory.write": new Set(["identifier", "int", "json"]),
 };
 
 const ESTIMATED_TOOL_COST_USD = {
   "fs.": 0.01,
   "db.": 0.02,
+  "memory.": 0.01,
+  "model.": 0.03,
   "net.": 0.05,
   "pay.": 0.10,
   "shell.": 0.10,
@@ -635,8 +638,10 @@ function typeCompatible(expected, actual) {
 
 function verifyBlock(stmts, ag, fn, byName, declaredCaps, taintedVars, validatedContracts, varTypes, diags) {
   let callCount = 0;
+  let oneShotApproved = new Set();
   for (const stmt of stmts) {
     if (stmt.kind === "if") {
+      oneShotApproved.clear();
       const t1 = new Set(taintedVars);
       const callsThen = verifyBlock(stmt.data.then, ag, fn, byName, declaredCaps, t1, new Map(validatedContracts), new Map(varTypes), diags);
       const t2 = new Set(taintedVars);
@@ -648,13 +653,18 @@ function verifyBlock(stmts, ag, fn, byName, declaredCaps, taintedVars, validated
       continue;
     }
     if (stmt.kind === "repeat") {
+      oneShotApproved.clear();
       const bodyCalls = verifyBlock(stmt.data.body, ag, fn, byName, declaredCaps, taintedVars, validatedContracts, varTypes, diags);
       callCount += Number(stmt.data.count) * bodyCalls;
       continue;
     }
-    if (stmt.kind === "require_human" && stmt.data.cond) {
-      const gated = new Set([...exprVars(stmt.data.cond.left), ...exprVars(stmt.data.cond.right)]);
-      for (const g of gated) taintedVars.delete(g);
+    if (stmt.kind === "require_human") {
+      oneShotApproved.clear();
+      if (stmt.data.cond) {
+        const gated = new Set([...exprVars(stmt.data.cond.left), ...exprVars(stmt.data.cond.right)]);
+        for (const g of gated) oneShotApproved.add(g);
+      }
+      continue;
     }
     if (stmt.kind === "let") {
       const { expr, name: varName } = stmt.data;
@@ -746,9 +756,10 @@ function verifyBlock(stmts, ag, fn, byName, declaredCaps, taintedVars, validated
       }
       if (SENSITIVE_SINKS.some((s) => target.startsWith(s))) {
         const allowedContracts = allowedContractsForSink(target);
+        const effectiveTainted = new Set([...taintedVars].filter((v) => !oneShotApproved.has(v)));
         for (const a of args) {
-          if (exprIsTainted(a, taintedVars)) {
-            const bad = [...exprVars(a)].filter((v) => taintedVars.has(v)).sort();
+          if (exprIsTainted(a, effectiveTainted)) {
+            const bad = [...exprVars(a)].filter((v) => effectiveTainted.has(v)).sort();
             diags.push({
               code: "E005",
               message: `Tainted data (${(bad.length ? bad : ["untrusted_expr"]).join(", ")}) flows into sensitive sink '${target}' without validate() or require_human().`,
@@ -793,6 +804,7 @@ function verifyBlock(stmts, ag, fn, byName, declaredCaps, taintedVars, validated
         }
       }
     }
+    oneShotApproved.clear();
   }
   return callCount;
 }

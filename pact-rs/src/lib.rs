@@ -699,19 +699,19 @@ pub fn scope_allows(scope: &str, target: &str) -> bool {
 }
 
 fn is_side_effect(target: &str) -> bool {
-    ["fs.", "net.", "shell.", "pay.", "db.", "model."]
+    ["fs.", "net.", "shell.", "pay.", "db.", "model.", "memory."]
         .iter()
         .any(|p| target.starts_with(p))
 }
 
 fn is_untrusted_source(target: &str) -> bool {
-    ["fs.read", "net.get", "net.fetch", "web.fetch", "mail.read", "model.reason", "model.plan"]
+    ["fs.read", "net.get", "net.fetch", "web.fetch", "mail.read", "model.reason", "model.plan", "memory.read"]
         .iter()
         .any(|p| target.starts_with(p))
 }
 
 fn is_sensitive_sink(target: &str) -> bool {
-    ["shell.", "pay.", "db.write", "db.delete", "net.post"]
+    ["shell.", "pay.", "db.write", "db.delete", "net.post", "memory.write"]
         .iter()
         .any(|p| target.starts_with(p))
 }
@@ -725,7 +725,7 @@ fn contract_allowed_for_sink(target: &str, contract: &str) -> bool {
         matches!(contract, "identifier" | "int")
     } else if target.starts_with("pay.") {
         matches!(contract, "amount" | "int" | "identifier")
-    } else if target.starts_with("db.write") {
+    } else if target.starts_with("db.write") || target.starts_with("memory.write") {
         matches!(contract, "identifier" | "int" | "json")
     } else if target.starts_with("db.delete") {
         matches!(contract, "identifier" | "int")
@@ -987,9 +987,11 @@ fn verify_block(
     diags: &mut Vec<Diagnostic>,
 ) -> usize {
     let mut call_count = 0usize;
+    let mut one_shot_approved: HashSet<String> = HashSet::new();
     for stmt in stmts {
         match stmt {
             Stmt::If { cond: _, then_body, else_body } => {
+                one_shot_approved.clear();
                 let mut t1 = tainted.clone();
                 let c1 = verify_block(then_body, ag, fn_decl, by_name, caps, &mut t1, &mut validated.clone(), &mut var_types.clone(), diags);
                 let mut t2 = tainted.clone();
@@ -1001,19 +1003,18 @@ fn verify_block(
                 continue;
             }
             Stmt::Repeat { count, body } => {
+                one_shot_approved.clear();
                 let bc = verify_block(body, ag, fn_decl, by_name, caps, tainted, validated, var_types, diags);
                 call_count += count * bc;
                 continue;
             }
             Stmt::RequireHuman { cond } => {
+                one_shot_approved.clear();
                 if let Some(c) = cond {
-                    let mut gated = HashSet::new();
-                    expr_vars(&c.left, &mut gated);
-                    expr_vars(&c.right, &mut gated);
-                    for g in gated {
-                        tainted.remove(&g);
-                    }
+                    expr_vars(&c.left, &mut one_shot_approved);
+                    expr_vars(&c.right, &mut one_shot_approved);
                 }
+                continue;
             }
             Stmt::Let { name, expr, .. } => {
                 var_types.insert(name.clone(), infer_type(expr, var_types));
@@ -1140,8 +1141,9 @@ fn verify_block(
                 });
             }
             if is_sensitive_sink(target) {
+                let eff_tainted: HashSet<String> = tainted.difference(&one_shot_approved).cloned().collect();
                 for a in args {
-                    if expr_is_tainted(a, tainted) {
+                    if expr_is_tainted(a, &eff_tainted) {
                         diags.push(Diagnostic {
                             code: "E005",
                             message: format!("Tainted data flows into sensitive sink '{}'", target),
@@ -1185,6 +1187,7 @@ fn verify_block(
                 }
             }
         }
+        one_shot_approved.clear();
     }
     call_count
 }
