@@ -22,8 +22,9 @@
 
 - **Simulator vs. Sandbox:** Browser playground and default CLI runs execute in **`simulator` mode** (`sim:...` placeholders). Real local file reads are available only via CLI `--sandbox-root <dir>` (`mode: "sandbox_fs_read+simulator"`), which resolves paths and symlinks inside the sandbox root.
 - **Estimated Costs:** `estimated_cost_usd` uses fixed per-tool prototype weights, **not** provider-reported API billing.
-- **Small Language Subset:** No general loops, arbitrary `if/else` branching, or static checking of `Json`/`Result` type annotations yet.
+- **Small Language Subset & Decorative Types:** No general loops or arbitrary `if/else` branching yet. Only `Tainted`/`Untrusted` parameter annotations are enforced by the checker; `Json`, `Result`, and other type names are currently decorative.
 - **Name Disambiguation:** This repo is **not** Kadena's smart-contract language (`Pact`), ACM's `Pact` (Programmatic Agent Control Types), Gabriel Lars Sabadin's `PACT` toolkit, or `pact-lang`.
+- **Related Work:** Unlike **CaMeL** (capability-based LLM execution in Python) or **Corvid** (compile-time model call budgets) and **ACM Pact** (typed imperative DSL for LLM/human/tool interaction), `pact` is a minimal zero-dependency static verifier + deterministic simulator designed to test canonicalized scopes, sink-typed `validate()` contracts, and operation-bound `approval_id` gates with 1:1 Python/JS parity.
 
 ---
 
@@ -37,8 +38,9 @@ python scripts/pact_cli.py check examples/unsafe_exfiltrate.pact   # fails E002 
 # 2. Run simulator (pauses at require_human with approval_id)
 python scripts/pact_cli.py run examples/invoice_agent.pact --inputs '{"doc":{"amount":7500}}'
 
-# 3. Approve a single gate or exact approval_id
+# 3. Approve a single gate or exact approval_id (or read real files inside --sandbox-root)
 python scripts/pact_cli.py run examples/invoice_agent.pact --inputs '{"doc":{"amount":7500}}' --approve
+python scripts/pact_cli.py run examples/invoice_agent.pact --inputs '{"doc":{"amount":7500}}' --approve --sandbox-root .
 
 # 4. Run multi-agent spawn with shared budget
 python scripts/pact_cli.py run examples/multi_agent_spawn.pact
