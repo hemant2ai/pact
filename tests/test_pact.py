@@ -1,4 +1,7 @@
+import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -7,7 +10,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pact.checker import verify_agents  # noqa: E402
-from pact.parser import parse  # noqa: E402
+from pact.lexer import LexError  # noqa: E402
+from pact.parser import ParseError, parse  # noqa: E402
 from pact.runtime import PactCompileError, run_source  # noqa: E402
 
 
@@ -151,13 +155,124 @@ class TestPactLanguage(unittest.TestCase):
               budget calls <= 2, cost_usd <= 0.10
               fn process(x: Json) -> Result {
                 let d = fs.read("/workspace/invoices/inv.txt")
-                return sanitize(d)
+                return validate(d, "identifier")
               }
             }
             """
             res = run_source(sb_src, sandbox_root=root)
-            self.assertEqual(res["mode"], "sandbox")
-            self.assertEqual(res["result"], "sanitized:INV-999")
+            self.assertEqual(res["mode"], "sandbox_fs_read+simulator")
+            self.assertEqual(res["result"], "INV-999")
+
+    def test_shared_fixtures_parity(self) -> None:
+        fixtures = json.loads((ROOT / "tests" / "shared_fixtures.json").read_text(encoding="utf-8"))
+        for fx in fixtures:
+            with self.subTest(fixture=fx["name"]):
+                if fx.get("expect_parse_error"):
+                    with self.assertRaises((ParseError, LexError)):
+                        parse(fx["source"])
+                    continue
+                diags = verify_agents(parse(fx["source"]))
+                self.assertEqual(sorted(d.code for d in diags), sorted(fx.get("expect_diag_codes", [])))
+                if "expect_status" in fx:
+                    res = run_source(
+                        fx["source"],
+                        inputs=fx.get("inputs", {}),
+                        human_approved=bool(fx.get("human_approved", False)),
+                    )
+                    self.assertEqual(res["status"], fx["expect_status"])
+
+    def test_unicode_nfkc_and_runtime_validator_rejection(self) -> None:
+        nfkc_src = """
+        agent Uni {
+          cap fs.read("/workspace/public")
+          budget calls <= 2
+          fn process(x: Json) -> Result {
+            return fs.read("/workspace/public/\uff0e\uff0e/secret.txt")
+          }
+        }
+        """
+        self.assertIn("E003", {d.code for d in verify_agents(parse(nfkc_src))})
+
+        inj_src = """
+        agent Cmd {
+          cap shell.exec("git")
+          budget calls <= 2
+          fn process(branch: Tainted) -> Result {
+            let safe = validate(branch, "identifier")
+            return shell.exec("git", safe)
+          }
+        }
+        """
+        with self.assertRaises(RuntimeError):
+            run_source(inj_src, inputs={"branch": "main; rm -rf /"})
+
+    def test_scoped_human_approval_and_single_gate_limit(self) -> None:
+        two_gates = """
+        agent TwoGates {
+          cap pay.transfer("vendor-allowlist")
+          budget calls <= 4, cost_usd <= 0.50
+          fn process(doc: Json) -> Result {
+            require_human("Gate 1") when doc.amount > 100
+            let a = pay.transfer("vendor-allowlist", doc.amount)
+            require_human("Gate 2") when doc.amount > 100
+            return pay.transfer("vendor-allowlist", doc.amount)
+          }
+        }
+        """
+        p1 = run_source(two_gates, inputs={"doc": {"amount": 500}})
+        self.assertEqual(p1["status"], "AWAITING_HUMAN")
+        id1 = p1["approval_request"]["approval_id"]
+        self.assertEqual(p1["approval_request"]["context"], {"doc.amount": 500})
+
+        # Single --approve only clears Gate 1, still pauses at Gate 2
+        p2 = run_source(two_gates, inputs={"doc": {"amount": 500}}, human_approved=True)
+        self.assertEqual(p2["status"], "AWAITING_HUMAN")
+        self.assertEqual(p2["prompt"], "Gate 2")
+        id2 = p2["approval_request"]["approval_id"]
+
+        # Wrong approval_id does not bypass
+        still_paused = run_source(two_gates, inputs={"doc": {"amount": 500}}, approved_ids=["deadbeef0000"])
+        self.assertEqual(still_paused["status"], "AWAITING_HUMAN")
+
+        # Both exact approval_ids complete
+        done = run_source(two_gates, inputs={"doc": {"amount": 500}}, approved_ids=[id1, id2])
+        self.assertEqual(done["status"], "COMPLETED")
+        self.assertEqual(done["shared_calls_used"], 2)
+
+    def test_sandbox_symlink_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside.txt"
+            outside.write_text("TOP_SECRET", encoding="utf-8")
+            sandbox = root / "box"
+            (sandbox / "workspace" / "public").mkdir(parents=True)
+            link_path = sandbox / "workspace" / "public" / "leak.txt"
+            try:
+                os.symlink(outside, link_path)
+            except OSError:
+                self.skipTest("OS does not allow unprivileged symlinks")
+
+            src = """
+            agent SymlinkTest {
+              cap fs.read("/workspace/public")
+              budget calls <= 2
+              fn process(x: Json) -> Result {
+                return fs.read("/workspace/public/leak.txt")
+              }
+            }
+            """
+            with self.assertRaises(RuntimeError):
+                run_source(src, sandbox_root=sandbox)
+
+    def test_unknown_function_raises_runtime_error(self) -> None:
+        ok_src = """
+        agent Simple {
+          budget calls <= 1
+          fn process(x: Json) -> Result { return x }
+        }
+        """
+        with self.assertRaises(RuntimeError):
+            run_source(ok_src, fn_name="nonexistent")
 
 
 if __name__ == "__main__":
