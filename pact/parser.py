@@ -72,8 +72,13 @@ class Parser:
 
     def parse_program(self) -> list[AgentDecl]:
         agents: list[AgentDecl] = []
+        seen_agents: set[str] = set()
         while self.peek().kind != "EOF":
-            agents.append(self.parse_agent())
+            ag = self.parse_agent()
+            if ag.name in seen_agents:
+                raise ParseError(f"Duplicate agent declaration '{ag.name}' at line {ag.line}")
+            seen_agents.add(ag.name)
+            agents.append(ag)
         return agents
 
     def parse_agent(self) -> AgentDecl:
@@ -81,14 +86,22 @@ class Parser:
         name = self.expect("IDENT").value
         self.expect("{")
         ag = AgentDecl(name=name, line=tok.line)
+        seen_fns: set[str] = set()
         while self.peek().kind not in ("}", "EOF"):
             k = self.peek().kind
             if k == "cap":
                 ag.caps.append(self.parse_cap())
             elif k == "budget":
+                if ag.budget is not None:
+                    bad = self.peek()
+                    raise ParseError(f"Duplicate 'budget' declaration in agent '{name}' at line {bad.line}:{bad.col}")
                 ag.budget = self.parse_budget()
             elif k == "fn":
-                ag.functions.append(self.parse_fn())
+                fn = self.parse_fn()
+                if fn.name in seen_fns:
+                    raise ParseError(f"Duplicate function '{fn.name}' in agent '{name}' at line {fn.line}")
+                seen_fns.add(fn.name)
+                ag.functions.append(fn)
             else:
                 bad = self.peek()
                 raise ParseError(f"Unexpected '{bad.value}' in agent body at line {bad.line}:{bad.col}")
@@ -116,10 +129,15 @@ class Parser:
         while True:
             field_name = self.expect("IDENT").value
             self.expect("<=")
-            val = float(self.expect("NUMBER").value)
+            raw_num = self.expect("NUMBER").value
             if field_name == "calls":
-                b.max_calls = int(val)
+                if "." in raw_num or int(raw_num) <= 0:
+                    raise ParseError(f"Budget 'calls' must be a positive integer, got '{raw_num}' at line {tok.line}")
+                b.max_calls = int(raw_num)
             elif field_name == "cost_usd":
+                val = float(raw_num)
+                if val < 0:
+                    raise ParseError(f"Budget 'cost_usd' must be non-negative at line {tok.line}")
                 b.max_cost_usd = val
             else:
                 raise ParseError(f"Unknown budget field '{field_name}' at line {tok.line}")
@@ -196,9 +214,13 @@ class Parser:
             if self.peek().kind == "when":
                 self.advance()
                 left = self.parse_expr()
-                op = self.advance().kind
+                op_tok = self.advance()
+                if op_tok.kind not in (">", "<", ">=", "<=", "==", "!="):
+                    raise ParseError(
+                        f"Invalid comparison operator '{op_tok.value}' in 'when' clause at line {op_tok.line}:{op_tok.col}"
+                    )
                 right = self.parse_expr()
-                cond = {"left": left, "op": op, "right": right}
+                cond = {"left": left, "op": op_tok.kind, "right": right}
             return Stmt("require_human", {"message": msg, "cond": cond}, tok.line)
         if tok.kind == "emit":
             self.advance()

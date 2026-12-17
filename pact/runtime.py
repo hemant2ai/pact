@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 from pathlib import Path
 from typing import Any
 
 from pact.checker import verify_agents
 from pact.parser import AgentDecl, parse
 
-TOOL_COST_USD = {
+_IDENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+ESTIMATED_TOOL_COST_USD = {
     "fs.": 0.01,
     "db.": 0.02,
     "net.": 0.05,
@@ -27,10 +31,48 @@ class PactCompileError(RuntimeError):
 
 
 def _tool_cost(target: str) -> float:
-    for prefix, cost in TOOL_COST_USD.items():
+    for prefix, cost in ESTIMATED_TOOL_COST_USD.items():
         if target.startswith(prefix):
             return cost
     return 0.01
+
+
+def _validate_contract(val: Any, contract: str) -> Any:
+    if contract == "identifier":
+        s = str(val)
+        if not _IDENT_RE.match(s):
+            raise RuntimeError(f"Validation failed for contract 'identifier': {s!r}")
+        return s
+    if contract == "int":
+        if isinstance(val, bool):
+            raise RuntimeError("Validation failed for contract 'int': boolean not allowed")
+        try:
+            return int(val)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"Validation failed for contract 'int': {val!r}") from exc
+    if contract == "amount":
+        if isinstance(val, bool):
+            raise RuntimeError("Validation failed for contract 'amount': boolean not allowed")
+        try:
+            num = float(val)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"Validation failed for contract 'amount': {val!r}") from exc
+        if not math.isfinite(num) or num <= 0:
+            raise RuntimeError(f"Validation failed for contract 'amount': must be finite > 0, got {val!r}")
+        return num
+    if contract == "json":
+        if isinstance(val, (dict, list)):
+            return val
+        try:
+            return json.loads(str(val))
+        except Exception as exc:
+            raise RuntimeError(f"Validation failed for contract 'json': {val!r}") from exc
+    if contract == "url":
+        s = str(val)
+        if not s.startswith("https://") or any(ch.isspace() for ch in s):
+            raise RuntimeError(f"Validation failed for contract 'url': {s!r}")
+        return s
+    raise RuntimeError(f"Unknown validator contract '{contract}'")
 
 
 def _eval_expr(
@@ -53,10 +95,12 @@ def _eval_expr(
     if t == "call":
         target = expr["target"]
         args = [_eval_expr(a, env, trace, budget_state, sandbox_root) for a in expr["args"]]
-        if target == "sanitize":
+        if target == "validate":
             val = args[0] if args else ""
-            trace.append({"op": "sanitize", "value": val})
-            return f"sanitized:{val}"
+            contract = str(args[1]) if len(args) > 1 else ""
+            validated = _validate_contract(val, contract)
+            trace.append({"op": "validate", "contract": contract, "ok": True})
+            return validated
 
         if budget_state["max_calls"] is not None:
             budget_state["calls"] += 1
@@ -113,12 +157,29 @@ def _eval_cond(
     return False
 
 
+def _collect_cond_context(
+    cond: dict[str, Any] | None,
+    env: dict[str, Any],
+    trace: list[dict[str, Any]],
+    budget_state: dict[str, Any],
+    sandbox_root: Path | None,
+) -> dict[str, Any]:
+    if not cond:
+        return {}
+    ctx: dict[str, Any] = {}
+    for side in ("left", "right"):
+        expr = cond[side]
+        if expr.get("type") == "var":
+            ctx[expr["name"]] = _eval_expr(expr, env, trace, budget_state, sandbox_root)
+    return ctx
+
+
 def _exec_agent(
     ag: AgentDecl,
     by_name: dict[str, AgentDecl],
     fn_name: str,
     inputs: dict[str, Any],
-    human_approved: bool,
+    approval_state: dict[str, Any],
     trace: list[dict[str, Any]],
     events: list[dict[str, Any]],
     budget_state: dict[str, Any],
@@ -135,16 +196,37 @@ def _exec_agent(
         if stmt.kind == "let":
             env[stmt.data["name"]] = _eval_expr(stmt.data["expr"], env, trace, budget_state, sandbox_root)
         elif stmt.kind == "require_human":
-            if _eval_cond(stmt.data["cond"], env, trace, budget_state, sandbox_root) and not human_approved:
-                trace.append({"op": "require_human", "agent": ag.name, "message": stmt.data["message"], "status": "PAUSED"})
-                return {
-                    "status": "AWAITING_HUMAN",
-                    "agent": ag.name,
-                    "prompt": stmt.data["message"],
-                    "trace": trace,
-                    "events": events,
-                }
-            trace.append({"op": "require_human", "agent": ag.name, "message": stmt.data["message"], "status": "APPROVED"})
+            if _eval_cond(stmt.data["cond"], env, trace, budget_state, sandbox_root):
+                ctx = _collect_cond_context(stmt.data["cond"], env, trace, budget_state, sandbox_root)
+                payload = {"agent": ag.name, "message": stmt.data["message"], "context": ctx}
+                approval_id = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+
+                approved = False
+                if approval_id in approval_state["approved_ids"]:
+                    approved = True
+                elif approval_state["single_approve_remaining"] > 0:
+                    approval_state["single_approve_remaining"] -= 1
+                    approved = True
+
+                if not approved:
+                    req = {
+                        "approval_id": approval_id,
+                        "agent": ag.name,
+                        "prompt": stmt.data["message"],
+                        "context": ctx,
+                    }
+                    trace.append({"op": "require_human", "status": "PAUSED", **req})
+                    return {
+                        "status": "AWAITING_HUMAN",
+                        "agent": ag.name,
+                        "prompt": stmt.data["message"],
+                        "approval_request": req,
+                        "trace": trace,
+                        "events": events,
+                    }
+                trace.append({"op": "require_human", "status": "APPROVED", "approval_id": approval_id, "agent": ag.name, "context": ctx})
+            else:
+                trace.append({"op": "require_human", "agent": ag.name, "message": stmt.data["message"], "status": "SKIPPED_CONDITION_FALSE"})
         elif stmt.kind == "spawn":
             child_name = stmt.data["agent"]
             child = by_name[child_name]
@@ -154,7 +236,7 @@ def _exec_agent(
             if child.functions and child.functions[0].params and child_args:
                 child_inputs[child.functions[0].params[0][0]] = child_args[0]
             sub_res = _exec_agent(
-                child, by_name, "process", child_inputs, human_approved, trace, events, budget_state, sandbox_root
+                child, by_name, "process", child_inputs, approval_state, trace, events, budget_state, sandbox_root
             )
             if sub_res["status"] == "AWAITING_HUMAN":
                 return sub_res
@@ -178,6 +260,7 @@ def run_source(
     fn_name: str = "process",
     inputs: dict[str, Any] | None = None,
     human_approved: bool = False,
+    approved_ids: set[str] | list[str] | None = None,
     sandbox_root: Path | None = None,
 ) -> dict[str, Any]:
     agents: list[AgentDecl] = parse(source)
@@ -195,9 +278,13 @@ def run_source(
         "cost_usd": 0.0,
         "max_cost_usd": ag.budget.max_cost_usd if ag.budget else None,
     }
+    approval_state: dict[str, Any] = {
+        "approved_ids": set(approved_ids or ()),
+        "single_approve_remaining": 1 if (human_approved and not approved_ids) else 0,
+    }
 
     res = _exec_agent(
-        ag, by_name, fn_name, dict(inputs or {}), human_approved, trace, events, budget_state, sandbox_root
+        ag, by_name, fn_name, dict(inputs or {}), approval_state, trace, events, budget_state, sandbox_root
     )
     if res["status"] == "AWAITING_HUMAN":
         return res
@@ -205,11 +292,11 @@ def run_source(
     trace_hash = hashlib.sha256(json.dumps(trace, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {
         "status": "COMPLETED",
-        "mode": "sandbox" if sandbox_root else "simulator",
+        "mode": "sandbox_fs_read+simulator" if sandbox_root else "simulator",
         "agent": ag.name,
         "result": res["result"],
         "shared_calls_used": budget_state["calls"],
-        "shared_cost_usd": budget_state["cost_usd"],
+        "estimated_cost_usd": budget_state["cost_usd"],
         "events": events,
         "trace": trace,
         "trace_hash": trace_hash,

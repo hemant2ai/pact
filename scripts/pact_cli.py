@@ -27,7 +27,8 @@ def main() -> None:
     p_run.add_argument("file", type=Path)
     p_run.add_argument("--fn", default="process")
     p_run.add_argument("--inputs", default="{}")
-    p_run.add_argument("--approve", action="store_true", help="Approve require_human gates")
+    p_run.add_argument("--approve", action="store_true", help="Approve a single require_human gate")
+    p_run.add_argument("--approve-id", action="append", default=[], help="Scoped approval_id from AWAITING_HUMAN output")
     p_run.add_argument("--sandbox-root", type=Path, default=None, help="Optional local directory for real fs.read")
 
     args = parser.parse_args()
@@ -47,6 +48,7 @@ def main() -> None:
                 fn_name=args.fn,
                 inputs=json.loads(args.inputs),
                 human_approved=args.approve,
+                approved_ids=args.approve_id,
                 sandbox_root=args.sandbox_root,
             )
             print(json.dumps(res, indent=2))

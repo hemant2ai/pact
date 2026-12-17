@@ -5,7 +5,7 @@ agent Coordinator {
 
   fn process(doc: Json) -> Result {
     let raw = fs.read("/workspace/invoices/inv_205.json")
-    let clean = sanitize(raw)
+    let clean = validate("inv_205", "identifier")
     spawn LedgerWorker(clean)
     emit PipelineDone(clean)
     return clean
